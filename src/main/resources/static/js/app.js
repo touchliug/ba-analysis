@@ -141,12 +141,15 @@ const marketApi = {
         return res.json();
     },
     async fourHourRise(periods, refresh) {
-        const res = await fetch(`${MARKET_BASE}/four-hour-rise?periods=${periods || 2}&refresh=${refresh ? 'true' : 'false'}`);
+        const q = new URLSearchParams({ refresh: refresh ? 'true' : 'false' });
+        if (periods) q.set('periods', String(periods));
+        const res = await fetch(`${MARKET_BASE}/four-hour-rise?${q.toString()}`);
         if (!res.ok) throw new Error(res.status === 503 ? '扫描进行中，请稍后' : '4h rise scan failed');
         return res.json();
     },
     async sendFourHourRiseMail(periods) {
-        const res = await fetch(`${MARKET_BASE}/four-hour-rise/send-mail?periods=${periods || 2}`, {
+        const q = periods ? `?periods=${periods}` : '';
+        const res = await fetch(`${MARKET_BASE}/four-hour-rise/send-mail${q}`, {
             method: 'POST'
         });
         const data = await res.json().catch(() => ({}));
@@ -219,7 +222,7 @@ const state = {
     hourlyRiseSeq: 0,
     hourlyRiseTimer: null,
     // 4h K线连涨告警
-    fourHourRisePeriod: 2,
+    fourHourRisePeriod: null,
     fourHourRiseSearch: '',
     fourHourRiseSeq: 0,
     fourHourRiseTimer: null,
@@ -983,6 +986,8 @@ async function loadAlerts() {
 /* ===== Market: 4h K线连涨告警 ===== */
 function renderFourHourRise() {
     const content = document.getElementById('content');
+    // 每次进入页面回到配置默认值
+    state.fourHourRisePeriod = null;
     content.innerHTML = `
         <div class="page-title">4h 连涨告警</div>
         <div class="detail-section">
@@ -994,11 +999,7 @@ function renderFourHourRise() {
             <div class="market-toolbar" style="margin-top:10px">
                 <label class="toolbar-label">连涨根数</label>
                 <select id="fhr-periods" class="toolbar-select">
-                    <option value="2">连续 2 根 4h (8小时)</option>
-                    <option value="3">连续 3 根 4h (12小时)</option>
-                    <option value="4">连续 4 根 4h (16小时)</option>
-                    <option value="5">连续 5 根 4h (20小时)</option>
-                    <option value="6">连续 6 根 4h (24小时)</option>
+                    <option value="">加载中…</option>
                 </select>
                 <input type="text" id="fhr-search" class="toolbar-input" style="width:150px"
                     placeholder="搜币种 (如 EVAA)" value="${escHtml(state.fourHourRiseSearch || '')}">
@@ -1010,9 +1011,8 @@ function renderFourHourRise() {
         </div>`;
 
     const sel = document.getElementById('fhr-periods');
-    sel.value = String(state.fourHourRisePeriod);
     sel.addEventListener('change', () => {
-        state.fourHourRisePeriod = parseInt(sel.value, 10) || 2;
+        state.fourHourRisePeriod = parseInt(sel.value, 10) || null;
         loadFourHourRise(false);
     });
 
@@ -1050,6 +1050,19 @@ function renderFourHourRise() {
     loadFourHourRise(false);
 }
 
+function applyFourHourRiseOptions(r) {
+    const sel = document.getElementById('fhr-periods');
+    if (!sel || !r) return;
+    const min = r.minPeriods || 2;
+    const max = r.maxPeriods || 10;
+    let html = '';
+    for (let i = min; i <= max; i++) {
+        html += `<option value="${i}">连续 ${i} 根 4h (${i * 4}小时)</option>`;
+    }
+    sel.innerHTML = html;
+    sel.value = String(r.periods);
+}
+
 function setFourHourRiseBusy(busy) {
     const btn = document.getElementById('fhr-go');
     if (btn) {
@@ -1083,20 +1096,23 @@ async function loadFourHourRise(refresh, silent) {
     const box = document.getElementById('market-result');
     if (!box) return;
     if (state.fourHourRiseTimer) { clearTimeout(state.fourHourRiseTimer); state.fourHourRiseTimer = null; }
-    const periods = state.fourHourRisePeriod;
+    const requestedPeriods = state.fourHourRisePeriod;
     const seq = (state.fourHourRiseSeq || 0) + 1;
     state.fourHourRiseSeq = seq;
     if (!silent) setFourHourRiseBusy(true);
     try {
-        const r = await marketApi.fourHourRise(periods, refresh);
-        if (state.currentView !== 'market-four-hour-rise' || state.fourHourRisePeriod !== periods
-                || seq !== state.fourHourRiseSeq) return;
+        const r = await marketApi.fourHourRise(requestedPeriods, refresh);
+        if (state.currentView !== 'market-four-hour-rise' || seq !== state.fourHourRiseSeq) return;
+        if (requestedPeriods == null) {
+            // 首次加载：采用后端配置值，并据此生成下拉
+            state.fourHourRisePeriod = r.periods;
+            applyFourHourRiseOptions(r);
+        }
         state.fourHourRiseLastData = r;
         updateFourHourMailBanner(r.mailStatus);
         renderFourHourRiseTable(r);
     } catch (e) {
-        if (state.currentView !== 'market-four-hour-rise' || state.fourHourRisePeriod !== periods
-                || seq !== state.fourHourRiseSeq) return;
+        if (state.currentView !== 'market-four-hour-rise' || seq !== state.fourHourRiseSeq) return;
         box.innerHTML = `<div class="error-msg">加载失败: ${escHtml(String(e.message || e))}</div>`;
     } finally {
         if (seq === state.fourHourRiseSeq) setFourHourRiseBusy(false);

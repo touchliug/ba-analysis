@@ -15,10 +15,11 @@ spring:
   mvc:
     log-resolved-exception: false
   mail:
-    host: ${MAIL_HOST:smtp.qq.com}
-    port: ${MAIL_PORT:465}
-    username: ${MAIL_USERNAME:}
-    password: ${MAIL_PASSWORD:}
+    host: smtp.qq.com
+    port: 465
+    username: 739944727@qq.com
+    # QQ 邮箱 SMTP 授权码 (非登录密码)
+    password: ncluuvzlbgxnbfde
     protocol: smtps
     default-encoding: UTF-8
     properties:
@@ -26,9 +27,9 @@ spring:
         smtp:
           auth: true
           ssl:
-            enable: ${MAIL_SSL_ENABLE:true}
+            enable: true
           starttls:
-            enable: ${MAIL_STARTTLS_ENABLE:false}
+            enable: false
           connectiontimeout: 10000
           timeout: 15000
           writetimeout: 15000
@@ -197,9 +198,9 @@ binance:
     enabled: true
     periods: 2
     mail:
-      enabled: ${ALERT_MAIL_ENABLED:false}
-      from: ${ALERT_MAIL_FROM:${MAIL_USERNAME:}}
-      to: ${ALERT_MAIL_TO:}
+      enabled: true
+      from: 739944727@qq.com
+      to: 739944727@qq.com
 
   # 启动扫描: 放量突破 / 高位旗形 / 突破回踩 / 散户空头拥挤 (四个捕捉器共用一次全市场加载)
   setup-scan:

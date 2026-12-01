@@ -139,6 +139,21 @@ const marketApi = {
         const res = await fetch(`${MARKET_BASE}/hourly-rise-oi?periods=${periods || 4}&refresh=${refresh ? 'true' : 'false'}`);
         if (!res.ok) throw new Error(res.status === 503 ? '扫描进行中，请稍后' : 'hourly scan failed');
         return res.json();
+    },
+    async fourHourRise(periods, refresh) {
+        const res = await fetch(`${MARKET_BASE}/four-hour-rise?periods=${periods || 2}&refresh=${refresh ? 'true' : 'false'}`);
+        if (!res.ok) throw new Error(res.status === 503 ? '扫描进行中，请稍后' : '4h rise scan failed');
+        return res.json();
+    },
+    async sendFourHourRiseMail(periods) {
+        const res = await fetch(`${MARKET_BASE}/four-hour-rise/send-mail?periods=${periods || 2}`, {
+            method: 'POST'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+            throw new Error(data.error || `邮件发送失败 (${res.status})`);
+        }
+        return data;
     }
 };
 
@@ -151,6 +166,7 @@ const RATIO_LABELS = {
 };
 const TICKER_TITLES = { gainers: '24h 涨幅榜', losers: '24h 跌幅榜', volume: '24h 成交额榜' };
 const MARKET_ITEMS = [
+    { view: 'market-four-hour-rise', label: '4h连涨告警' },
     { view: 'market-hourly-rise', label: '小时连涨OI增' },
     { view: 'market-alert', label: '异动预警' },
     { view: 'market-screen', label: '选币' },
@@ -190,7 +206,13 @@ const state = {
     // 小时连涨 OI 增
     hourlyRisePeriod: 4,
     hourlyRiseSeq: 0,
-    hourlyRiseTimer: null
+    hourlyRiseTimer: null,
+    // 4h K线连涨告警
+    fourHourRisePeriod: 2,
+    fourHourRiseSearch: '',
+    fourHourRiseSeq: 0,
+    fourHourRiseTimer: null,
+    fourHourRiseLastData: null
 };
 
 /* ===== Sidebar ===== */
@@ -242,8 +264,10 @@ function renderSidebar() {
 function renderCurrentView() {
     if (state.alertTimer) { clearTimeout(state.alertTimer); state.alertTimer = null; }
     if (state.hourlyRiseTimer) { clearTimeout(state.hourlyRiseTimer); state.hourlyRiseTimer = null; }
+    if (state.fourHourRiseTimer) { clearTimeout(state.fourHourRiseTimer); state.fourHourRiseTimer = null; }
     switch (state.currentView) {
         case 'detail': renderDetail(state.currentAnalyzer); break;
+        case 'market-four-hour-rise': renderFourHourRise(); break;
         case 'market-hourly-rise': renderHourlyRise(); break;
         case 'market-lsr': renderMarketLsr(); break;
         case 'market-stage': renderStage(); break;
@@ -937,6 +961,185 @@ async function loadAlerts() {
         box.innerHTML = `<div class="error-msg">加载失败: ${escHtml(String(e))}</div>`;
     }
     state.alertTimer = setTimeout(loadAlerts, 60000);
+}
+
+/* ===== Market: 4h K线连涨告警 ===== */
+function renderFourHourRise() {
+    const content = document.getElementById('content');
+    content.innerHTML = `
+        <div class="page-title">4h 连涨告警</div>
+        <div class="detail-section">
+            <div class="flow-hint">
+                口径：全市场合约最近 N 根<strong>已收盘</strong> 4h K 线全部 <code>close &gt; open</code>（不设涨幅过滤门槛）。
+                后台定时任务每 4 小时（北京时间 <code>00:05 / 04:05 / 08:05 / 12:05 / 16:05 / 20:05</code>）自动扫描并在命中时发送汇总邮件；同一 4h 收盘窗口不重复发信。
+            </div>
+            <div id="fhr-mail-banner" class="mail-status-banner">邮件状态：加载中…</div>
+            <div class="market-toolbar" style="margin-top:10px">
+                <label class="toolbar-label">连涨根数</label>
+                <select id="fhr-periods" class="toolbar-select">
+                    <option value="2">连续 2 根 4h (8小时)</option>
+                    <option value="3">连续 3 根 4h (12小时)</option>
+                    <option value="4">连续 4 根 4h (16小时)</option>
+                    <option value="5">连续 5 根 4h (20小时)</option>
+                    <option value="6">连续 6 根 4h (24小时)</option>
+                </select>
+                <input type="text" id="fhr-search" class="toolbar-input" style="width:150px"
+                    placeholder="搜币种 (如 EVAA)" value="${escHtml(state.fourHourRiseSearch || '')}">
+                <button class="btn-primary" id="fhr-go">立即扫描</button>
+                <button class="btn-default" id="fhr-send-mail">发送告警邮件</button>
+            </div>
+            <div id="fhr-status" class="hr-status" style="display:none"></div>
+            <div id="market-result"><div class="loading">扫描中…</div></div>
+        </div>`;
+
+    const sel = document.getElementById('fhr-periods');
+    sel.value = String(state.fourHourRisePeriod);
+    sel.addEventListener('change', () => {
+        state.fourHourRisePeriod = parseInt(sel.value, 10) || 2;
+        loadFourHourRise(false);
+    });
+
+    const searchInput = document.getElementById('fhr-search');
+    searchInput.addEventListener('input', () => {
+        state.fourHourRiseSearch = (searchInput.value || '').trim().toUpperCase();
+        if (state.fourHourRiseLastData) {
+            renderFourHourRiseTable(state.fourHourRiseLastData);
+        }
+    });
+
+    document.getElementById('fhr-go').addEventListener('click', () => loadFourHourRise(true));
+    document.getElementById('fhr-send-mail').addEventListener('click', async () => {
+        const btn = document.getElementById('fhr-send-mail');
+        const status = document.getElementById('fhr-status');
+        btn.disabled = true;
+        btn.textContent = '发送中…';
+        status.style.display = '';
+        status.textContent = '正在发送 4h 连涨告警邮件…';
+        try {
+            const res = await marketApi.sendFourHourRiseMail(state.fourHourRisePeriod);
+            status.textContent = `邮件发送成功：${res.message || '已发送'}`;
+            if (res.mailStatus && state.fourHourRiseLastData) {
+                state.fourHourRiseLastData.mailStatus = res.mailStatus;
+                updateFourHourMailBanner(res.mailStatus);
+            }
+        } catch (e) {
+            status.textContent = `邮件发送失败：${e.message || e}`;
+        } finally {
+            btn.disabled = false;
+            btn.textContent = '发送告警邮件';
+        }
+    });
+
+    loadFourHourRise(false);
+}
+
+function setFourHourRiseBusy(busy) {
+    const btn = document.getElementById('fhr-go');
+    if (btn) {
+        btn.disabled = busy;
+        btn.textContent = busy ? '扫描中…' : '立即扫描';
+    }
+    const sel = document.getElementById('fhr-periods');
+    if (sel) sel.disabled = busy;
+    const status = document.getElementById('fhr-status');
+    if (status) {
+        status.style.display = busy ? '' : 'none';
+        status.textContent = busy ? '正在扫描全市场 4h K 线，完成后自动刷新…' : '';
+    }
+}
+
+function updateFourHourMailBanner(mailStatus) {
+    const banner = document.getElementById('fhr-mail-banner');
+    if (!banner || !mailStatus) return;
+    const badgeCls = mailStatus.configured
+        ? (mailStatus.enabled ? 'mail-badge on' : 'mail-badge manual')
+        : 'mail-badge off';
+    const badgeLabel = mailStatus.configured
+        ? (mailStatus.enabled ? '定时邮件已启用' : '仅手动发信')
+        : 'SMTP未配置';
+    banner.innerHTML = `<span class="${badgeCls}">${escHtml(badgeLabel)}</span>
+        <span>${escHtml(mailStatus.statusText || '')}</span>`;
+}
+
+async function loadFourHourRise(refresh, silent) {
+    if (state.currentView !== 'market-four-hour-rise') return;
+    const box = document.getElementById('market-result');
+    if (!box) return;
+    if (state.fourHourRiseTimer) { clearTimeout(state.fourHourRiseTimer); state.fourHourRiseTimer = null; }
+    const periods = state.fourHourRisePeriod;
+    const seq = (state.fourHourRiseSeq || 0) + 1;
+    state.fourHourRiseSeq = seq;
+    if (!silent) setFourHourRiseBusy(true);
+    try {
+        const r = await marketApi.fourHourRise(periods, refresh);
+        if (state.currentView !== 'market-four-hour-rise' || state.fourHourRisePeriod !== periods
+                || seq !== state.fourHourRiseSeq) return;
+        state.fourHourRiseLastData = r;
+        updateFourHourMailBanner(r.mailStatus);
+        renderFourHourRiseTable(r);
+    } catch (e) {
+        if (state.currentView !== 'market-four-hour-rise' || state.fourHourRisePeriod !== periods
+                || seq !== state.fourHourRiseSeq) return;
+        box.innerHTML = `<div class="error-msg">加载失败: ${escHtml(String(e.message || e))}</div>`;
+    } finally {
+        if (seq === state.fourHourRiseSeq) setFourHourRiseBusy(false);
+    }
+    state.fourHourRiseTimer = setTimeout(() => loadFourHourRise(false, true), 60000);
+}
+
+function renderFourHourRiseTable(r) {
+    const box = document.getElementById('market-result');
+    if (!box || !r) return;
+    const scanned = new Date(r.scannedAt).toLocaleString('zh-CN');
+    const kw = (state.fourHourRiseSearch || '').trim().toUpperCase();
+    const allMatches = r.matches || [];
+    const filtered = kw ? allMatches.filter(m => m.symbol.toUpperCase().includes(kw)) : allMatches;
+
+    if (filtered.length === 0) {
+        box.innerHTML = `<div class="result-summary">共 ${r.matchedCount} 个命中${kw ? ` (过滤后 0 个)` : ''} · 扫描 ${r.totalSymbols} 个币 · 扫描于 ${scanned}</div>
+            <div class="empty-state">没有符合条件的币种</div>`;
+        return;
+    }
+
+    const trs = filtered.map((m, idx) => {
+        const endStr = new Date(m.windowEnd + 1).toLocaleString('zh-CN', { hour12: false });
+        return `<tr class="fhr-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer">
+            <td>${idx + 1}</td>
+            <td><strong>${escHtml(m.symbol)}</strong></td>
+            <td>${fmtNum(m.price)}</td>
+            <td>${pctSpan(m.windowChangePercent * 100, 2)}</td>
+            <td>${pctSpan(m.prevBarChangePercent * 100, 2)}</td>
+            <td>${pctSpan(m.lastBarChangePercent * 100, 2)}</td>
+            <td><span class="streak-pill">${m.streak}根</span> ${pctSpan(m.streakChangePercent * 100, 2)}</td>
+            <td>${fmtVol(m.lastBarQuoteVolume)}</td>
+            <td>${fmtVol(m.quoteVolume24h)}</td>
+            <td>${endStr}</td>
+        </tr>`;
+    }).join('');
+
+    box.innerHTML = `
+        <div class="result-summary">共 ${r.matchedCount} 个命中${kw ? ` (筛选显示 ${filtered.length} 个)` : ''} · 扫描 ${r.totalSymbols} 个币 ·
+            过期跳过 ${r.skippedStale || 0} 个 · 扫描于 ${scanned} · 点行看资金流</div>
+        <div class="result-table-wrap"><table class="result-table">
+            <thead><tr>
+                <th>#</th>
+                <th>币种</th>
+                <th>现价</th>
+                <th>${r.periods}根4h涨幅</th>
+                <th>前一根4h</th>
+                <th>最新4h</th>
+                <th>实际连阳(累计)</th>
+                <th>最新4h成交额</th>
+                <th>24h成交额</th>
+                <th>窗口收盘</th>
+            </tr></thead>
+            <tbody>${trs}</tbody></table></div>`;
+    box.querySelectorAll('.fhr-row').forEach(tr => tr.addEventListener('click', () => {
+        state.flowSymbol = tr.dataset.symbol;
+        state.currentView = 'market-flow';
+        renderSidebar();
+        renderCurrentView();
+    }));
 }
 
 /* ===== Market: 小时连涨 + OI 净增 ===== */

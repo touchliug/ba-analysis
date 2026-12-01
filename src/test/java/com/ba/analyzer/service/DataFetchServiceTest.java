@@ -74,6 +74,23 @@ class DataFetchServiceTest {
     }
 
     @Test
+    void supportsFourHourIntervalAndKeepsCacheSeparate() {
+        assertEquals(4 * 3_600_000L, DataFetchService.intervalMillis("4h"));
+
+        when(dataStore.getKlinesBatch(anyList(), eq("4h"), anyInt(), anyLong()))
+                .thenReturn(Map.of("BTCUSDT", klines(6)));
+        when(dataStore.getKlinesBatch(anyList(), eq("1h"), anyInt(), anyLong()))
+                .thenReturn(Map.of("BTCUSDT", klines(6)));
+
+        dataFetchService.fetchKlines(List.of("BTCUSDT"), "4h", 4);
+        dataFetchService.fetchKlines(List.of("BTCUSDT"), "4h", 2);
+        dataFetchService.fetchKlines(List.of("BTCUSDT"), "1h", 4);
+
+        verify(dataStore, times(1)).getKlinesBatch(anyList(), eq("4h"), anyInt(), anyLong());
+        verify(dataStore, times(1)).getKlinesBatch(anyList(), eq("1h"), anyInt(), anyLong());
+    }
+
+    @Test
     void readsOpenInterestForRequestedPeriod() {
         OpenInterestData oi = new OpenInterestData();
         oi.setSymbol("BTCUSDT");

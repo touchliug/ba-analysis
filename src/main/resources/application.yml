@@ -14,6 +14,24 @@ server:
 spring:
   mvc:
     log-resolved-exception: false
+  mail:
+    host: ${MAIL_HOST:smtp.qq.com}
+    port: ${MAIL_PORT:465}
+    username: ${MAIL_USERNAME:}
+    password: ${MAIL_PASSWORD:}
+    protocol: smtps
+    default-encoding: UTF-8
+    properties:
+      mail:
+        smtp:
+          auth: true
+          ssl:
+            enable: ${MAIL_SSL_ENABLE:true}
+          starttls:
+            enable: ${MAIL_STARTTLS_ENABLE:false}
+          connectiontimeout: 10000
+          timeout: 15000
+          writetimeout: 15000
   datasource:
     # 连接信息从环境变量读取 (start.sh 会自动加载本地 .env)。
     # DB_PASSWORD 无默认值: 未设置则启动失败, 避免把密码写进版本库。
@@ -163,11 +181,22 @@ binance:
     short-term-analysis: "0 */5 * * * ?"
     # 整点后 10 分钟: 等 ba-sync 把上一个整点的 1h OI 写入库 (其 mid-freq 在 :05/:35)
     hourly-scan: "0 10 * * * ?"
+    # 每 4 小时整点后第 5 分钟: 等 ba-sync 在 :01 把刚收盘的 4h K 线写入库
+    four-hour-alert: "0 5 0/4 * * ?"
 
   # 每小时扫描: 最近 N 根已收盘 1h 线连阳 + 同窗口 sum_open_interest 净增 (独立页面, 不进分析器框架)
   hourly-scan:
     enabled: true
     periods: 4
+
+  # 4h K线连涨后台监控与邮件告警 (独立页面, 不进分析器框架)
+  four-hour-alert:
+    enabled: true
+    periods: 2
+    mail:
+      enabled: ${ALERT_MAIL_ENABLED:false}
+      from: ${ALERT_MAIL_FROM:${MAIL_USERNAME:}}
+      to: ${ALERT_MAIL_TO:}
 
   report:
     dir: ./reports

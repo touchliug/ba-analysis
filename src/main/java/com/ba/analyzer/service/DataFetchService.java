@@ -89,10 +89,11 @@ public class DataFetchService {
         return stored;
     }
 
-    /** 1d / 1h 周期对应的毫秒数。 */
+    /** 1d / 4h / 1h 周期对应的毫秒数。 */
     public static long intervalMillis(String interval) {
         return switch (interval) {
             case "1d" -> DAY_MS;
+            case "4h" -> 4 * HOUR_MS;
             case "1h" -> HOUR_MS;
             default -> throw new IllegalArgumentException("Unsupported interval: " + interval);
         };

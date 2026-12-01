@@ -17,6 +17,7 @@ public class AppProperties {
     private ScheduleConfig schedule = new ScheduleConfig();
     private ReportConfig report = new ReportConfig();
     private HourlyScanConfig hourlyScan = new HourlyScanConfig();
+    private FourHourAlertConfig fourHourAlert = new FourHourAlertConfig();
 
     /** 原币安客户端时代的并发配置, 拆分后只剩 historyBufferDays 被分析器使用。 */
     @Data
@@ -228,6 +229,8 @@ public class AppProperties {
         private String shortTermAnalysis = "0 */5 * * * ?";
         /** 整点后 10 分钟: 等 ba-sync 把上一个整点的 1h OI 写入库。 */
         private String hourlyScan = "0 10 * * * ?";
+        /** 每 4 小时整点后第 5 分钟: 等 ba-sync 在 :01 把刚收盘的 4h K 线写入库。 */
+        private String fourHourAlert = "0 5 0/4 * * ?";
     }
 
     /** 每小时扫描: 最近 N 根已收盘 1h 线连阳 + 同窗口 sum_open_interest 净增。 */
@@ -236,6 +239,22 @@ public class AppProperties {
         private boolean enabled = true;
         @Min(2)
         private int periods = 4;
+    }
+
+    /** 4h K 线连涨后台监控与邮件告警。 */
+    @Data
+    public static class FourHourAlertConfig {
+        private boolean enabled = true;
+        @Min(2)
+        private int periods = 2;
+        private MailConfig mail = new MailConfig();
+
+        @Data
+        public static class MailConfig {
+            private boolean enabled = false;
+            private String from = "";
+            private String to = "";
+        }
     }
 
     @Data

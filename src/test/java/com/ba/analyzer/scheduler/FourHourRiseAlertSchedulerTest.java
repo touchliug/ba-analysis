@@ -31,7 +31,7 @@ class FourHourRiseAlertSchedulerTest {
         props.getFourHourAlert().setEnabled(true);
         when(svc.runScheduledScanAndAlert()).thenReturn(
                 new FourHourRiseAlertService.ScanResult(
-                        1000L, 522, 3, 2, 0, 0L, 0L,
+                        1000L, 522, 3, 2, 2, 2, 10, 0, 0L, 0L,
                         new FourHourRiseAlertService.MailStatus(true, true, 1000L, 0L, "已发送"),
                         List.of()));
 

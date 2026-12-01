@@ -18,7 +18,7 @@ class FourHourRiseAlertControllerTest {
 
     private static FourHourRiseAlertService.ScanResult empty(int periods) {
         return new FourHourRiseAlertService.ScanResult(
-                System.currentTimeMillis(), 522, 0, periods, 0, 0L, 0L,
+                System.currentTimeMillis(), 522, 0, periods, periods, 2, 10, 0, 0L, 0L,
                 new FourHourRiseAlertService.MailStatus(false, false, 0L, 0L, "未配置"),
                 List.of());
     }
@@ -48,6 +48,23 @@ class FourHourRiseAlertControllerTest {
 
         assertEquals(503, controller.fourHourRise(2, true).getStatusCode().value());
         assertEquals(500, controller.fourHourRise(2, false).getStatusCode().value());
+    }
+
+    @Test
+    void usesConfiguredPeriodsWhenParamMissing() {
+        FourHourRiseAlertService svc = mock(FourHourRiseAlertService.class);
+        when(svc.configuredPeriods()).thenReturn(3);
+        when(svc.getLatest(3, false)).thenReturn(empty(3));
+        when(svc.sendManualAlertEmail(3))
+                .thenReturn(new EmailNotificationService.SendOutcome(true, "已发送"));
+        when(svc.currentMailStatus()).thenReturn(
+                new FourHourRiseAlertService.MailStatus(true, true, 123L, 456L, "已发送"));
+        FourHourRiseAlertController controller = new FourHourRiseAlertController(svc);
+
+        assertEquals(200, controller.fourHourRise(null, false).getStatusCode().value());
+        assertEquals(200, controller.sendMail(null).getStatusCode().value());
+        verify(svc).getLatest(3, false);
+        verify(svc).sendManualAlertEmail(3);
     }
 
     @Test

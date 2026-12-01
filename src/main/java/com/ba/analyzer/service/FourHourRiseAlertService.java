@@ -74,6 +74,9 @@ public class FourHourRiseAlertService {
             int totalSymbols,
             int matchedCount,
             int periods,
+            int configuredPeriods,
+            int minPeriods,
+            int maxPeriods,
             int skippedStale,
             long windowStart,
             long windowEnd,
@@ -131,6 +134,11 @@ public class FourHourRiseAlertService {
         return Math.min(Math.max(periods, MIN_PERIODS), MAX_PERIODS);
     }
 
+    /** 配置里的默认连涨根数（已 clamp 到合法范围）。 */
+    public int configuredPeriods() {
+        return clampPeriods(appProperties.getFourHourAlert().getPeriods());
+    }
+
     public ScanResult getLatest(int periods, boolean refresh) {
         int n = clampPeriods(periods);
         long now = clock.getAsLong();
@@ -175,7 +183,8 @@ public class FourHourRiseAlertService {
         List<String> symbols = symbolService.getSymbolNames();
         if (symbols == null || symbols.isEmpty()) {
             ScanResult empty = new ScanResult(
-                    startedAt, 0, 0, n, 0, 0L, 0L, currentMailStatus(), List.of());
+                    startedAt, 0, 0, n, configuredPeriods(), MIN_PERIODS, MAX_PERIODS,
+                    0, 0L, 0L, currentMailStatus(), List.of());
             slots.put(n, empty);
             scanCounts.merge(n, 1L, Long::sum);
             log.warn("four-hour-rise scan: no symbols");
@@ -266,6 +275,9 @@ public class FourHourRiseAlertService {
                 symbols.size(),
                 matches.size(),
                 n,
+                configuredPeriods(),
+                MIN_PERIODS,
+                MAX_PERIODS,
                 skippedStale,
                 maxWindowStart,
                 maxWindowEnd,
@@ -357,6 +369,7 @@ public class FourHourRiseAlertService {
     private ScanResult withCurrentMailStatus(ScanResult r) {
         return new ScanResult(
                 r.scannedAt(), r.totalSymbols(), r.matchedCount(), r.periods(),
+                r.configuredPeriods(), r.minPeriods(), r.maxPeriods(),
                 r.skippedStale(), r.windowStart(), r.windowEnd(), currentMailStatus(), r.matches());
     }
 

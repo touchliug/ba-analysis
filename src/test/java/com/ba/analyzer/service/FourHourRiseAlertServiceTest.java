@@ -240,4 +240,23 @@ class FourHourRiseAlertServiceTest {
         assertThat(subject.getValue()).contains("4h K线连涨告警").contains("1 个合约");
         assertThat(html.getValue()).contains("EVAAUSDT").contains("+50.00%").contains("+20.00%").contains("+25.00%");
     }
+
+    @Test
+    void reportsConfiguredAndAllowedPeriodRange() {
+        props.getFourHourAlert().setPeriods(3);
+        long t0 = 100 * FOUR_HOUR_MS;
+        when(symbols.getSymbolNames()).thenReturn(List.of("BTCUSDT"));
+        when(dataFetch.fetchKlines(anyList(), eq("4h"), anyInt())).thenReturn(Map.of(
+                "BTCUSDT", List.of(
+                        bar(t0 - 2 * FOUR_HOUR_MS, 100, 105, 1_000_000),
+                        bar(t0 - 1 * FOUR_HOUR_MS, 105, 110, 1_000_000))));
+
+        FourHourRiseAlertService.ScanResult r = service.scan(2);
+
+        assertThat(r.periods()).isEqualTo(2);
+        assertThat(r.configuredPeriods()).isEqualTo(3);
+        assertThat(r.minPeriods()).isEqualTo(2);
+        assertThat(r.maxPeriods()).isEqualTo(10);
+        assertThat(FourHourRiseAlertService.clampPeriods(12)).isEqualTo(10);
+    }
 }

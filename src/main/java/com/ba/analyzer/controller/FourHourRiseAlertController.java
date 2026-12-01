@@ -24,9 +24,10 @@ public class FourHourRiseAlertController {
 
     @GetMapping(value = "/api/market/four-hour-rise", produces = "application/json;charset=UTF-8")
     public ResponseEntity<?> fourHourRise(
-            @RequestParam(defaultValue = "2") int periods,
+            @RequestParam(required = false) Integer periods,
             @RequestParam(defaultValue = "false") boolean refresh) {
-        int n = FourHourRiseAlertService.clampPeriods(periods);
+        int n = FourHourRiseAlertService.clampPeriods(
+                periods != null ? periods : fourHourRiseAlertService.configuredPeriods());
         try {
             return ResponseEntity.ok(fourHourRiseAlertService.getLatest(n, refresh));
         } catch (FourHourRiseAlertService.ScanBusyException e) {
@@ -41,8 +42,9 @@ public class FourHourRiseAlertController {
 
     @PostMapping(value = "/api/market/four-hour-rise/send-mail", produces = "application/json;charset=UTF-8")
     public ResponseEntity<Map<String, Object>> sendMail(
-            @RequestParam(defaultValue = "2") int periods) {
-        int n = FourHourRiseAlertService.clampPeriods(periods);
+            @RequestParam(required = false) Integer periods) {
+        int n = FourHourRiseAlertService.clampPeriods(
+                periods != null ? periods : fourHourRiseAlertService.configuredPeriods());
         try {
             EmailNotificationService.SendOutcome outcome =
                     fourHourRiseAlertService.sendManualAlertEmail(n);

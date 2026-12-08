@@ -408,4 +408,73 @@ class SetupScanServiceTest {
                 .withBean(SetupScanService.class)
                 .run(ctx -> assertThat(ctx).hasNotFailed());
     }
+
+    @Test
+    void volumeSpikeRejectsLongUpperWickAndKeepsPositiveRiskRewardOnTightBox() {
+        // 1) 冲高 +80% 但被砸回仅涨 +10%（收盘落在振幅 16% 处 < 0.55），属于诱多长上影，应拒绝
+        List<KlineData> wickBars = flatBars(now - 2 * H, 24, 1.0, 1_000_000);
+        wickBars.add(bar(now - H, 1.0, 1.80, 0.95, 1.09, 20_000_000));
+        stub(wickBars, flatDaily(20, 1.05, 0.95, 1.0));
+        assertThat(service.scanAll().get(SetupScanService.TYPE_VOLUME_SPIKE).matchedCount()).isZero();
+
+        // 2) 极窄 20 日箱体 (0.95~1.05, 箱高仅 0.10)，点火 1h 直接拉至 1.28 (> 1.05+0.10=1.15)：盈亏比仍必须 > 0
+        List<KlineData> strongBars = flatBars(now - 2 * H, 24, 1.0, 1_000_000);
+        strongBars.add(bar(now - H, 1.0, 1.30, 0.99, 1.28, 20_000_000));
+        stub(strongBars, flatDaily(20, 1.05, 0.95, 1.0));
+        SetupScanService.ScanResult ok = service.scanAll().get(SetupScanService.TYPE_VOLUME_SPIKE);
+        assertThat(ok.matchedCount()).isEqualTo(1);
+        assertThat(ok.matches().get(0).riskReward()).isGreaterThan(0);
+        assertThat(ok.matches().get(0).note()).contains("追高谨慎");
+    }
+
+    @Test
+    void flagBreakoutRejectsMidCrashConsolidationFarBelow30dPeak() {
+        // 30 日前 0.5 -> 中途曾拉到 6.0 -> 腰斩跌回 3.0~3.15 横盘（距峰值 6.0 已回撤 50% > 20%），不应判为高位旗形
+        List<KlineData> h1 = new ArrayList<>();
+        for (int i = 19; i >= 11; i--) h1.add(bar(now - H - i * H, 3.0, 3.0, 3.0, 3.0, 1_000_000));
+        for (int i = 10; i >= 1; i--) h1.add(bar(now - H - i * H, 3.05, 3.15, 3.0, 3.05, 1_000_000));
+        h1.add(bar(now - H, 3.1, 3.30, 3.05, 3.25, 2_000_000));
+
+        List<KlineData> d1 = flatDaily(32, 3.1, 2.9, 3.0);
+        d1.set(1, daily(now - 2 * D - 30 * D, 0.6, 0.4, 0.5));
+        d1.set(15, daily(now - 2 * D - 16 * D, 6.0, 4.5, 5.2)); // 16 天前见顶 6.0
+        stub(h1, d1);
+
+        assertThat(service.scanAll().get(SetupScanService.TYPE_FLAG_BREAKOUT).matchedCount()).isZero();
+    }
+
+    @Test
+    void pullbackConfirmUsesMultiBarWaveHighInsteadOfFirstSpikeBarOnly() {
+        // 第 1 根脉冲涨到 2.0，第 2 根继续拉升见顶 3.0，随后暴跌到 1.30（相对真波段 0.95->3.0 已深跌 82.9% > 78.6%）
+        long spikeT = now - 6 * H;
+        List<KlineData> h1 = flatBars(now - 7 * H, 44, 1.0, 1_000_000);
+        h1.add(bar(spikeT, 1.0, 2.0, 0.95, 1.9, 40_000_000));
+        h1.add(bar(spikeT + H, 1.9, 3.0, 1.85, 2.8, 15_000_000)); // 延续冲高至 3.0
+        h1.add(bar(spikeT + 2 * H, 2.8, 2.8, 1.8, 1.9, 8_000_000));
+        h1.add(bar(spikeT + 3 * H, 1.9, 1.9, 1.4, 1.45, 7_000_000));
+        h1.add(bar(spikeT + 4 * H, 1.45, 1.5, 1.30, 1.35, 6_000_000));
+        h1.add(bar(now - H, 1.35, 1.55, 1.32, 1.52, 10_000_000));
+        stub(h1, flatDaily(20, 3.0, 1.0, 1.5));
+
+        assertThat(service.scanAll().get(SetupScanService.TYPE_PULLBACK_CONFIRM).matchedCount()).isZero();
+    }
+
+    @Test
+    void retailShortRejectsWaterfallDowntrend() {
+        // 24h 内从 2.0 单边阴跌至 1.75 (-12.5% < -8%)，即使散户做空且大户比被动抬升也不应入选观察名单
+        List<KlineData> falling = new ArrayList<>();
+        for (int i = 24; i >= 0; i--) {
+            double p = 1.75 + (2.0 - 1.75) * (i / 24.0);
+            falling.add(bar(now - H - i * H, p, p * 1.01, p * 0.99, p, 1_000_000));
+        }
+        stub(falling, flatDaily(20, 2.2, 1.7, 1.8));
+        when(dataFetch.getLongShortRatioBatch(anyList(), eq("GLOBAL_ACCOUNT"), anyString(), anyInt()))
+                .thenReturn(Map.of("AAAUSDT", List.of(lsr("GLOBAL_ACCOUNT", now - H, 0.44))));
+        when(dataFetch.getLongShortRatioBatch(anyList(), eq("TOP_POSITION"), anyString(), anyInt()))
+                .thenReturn(Map.of("AAAUSDT", topRising()));
+        when(dataFetch.fetchOpenInterestHistoryBatch(anyList(), eq("1h"), anyInt()))
+                .thenReturn(Map.of("AAAUSDT", flatOi()));
+
+        assertThat(service.scanAll().get(SetupScanService.TYPE_RETAIL_SHORT).matchedCount()).isZero();
+    }
 }

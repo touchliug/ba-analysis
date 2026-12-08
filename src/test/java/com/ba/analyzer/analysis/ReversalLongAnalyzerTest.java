@@ -158,4 +158,73 @@ class ReversalLongAnalyzerTest {
         assertTrue(coins.get(0).getScore() >= coins.get(1).getScore(), "应按质量分降序");
         assertEquals("HIGHUSDT", coins.get(0).getSymbol());
     }
+
+    @Test
+    void extendsConsecutiveDeclineDaysAndStopsAtPriorUpDay() {
+        // 前置一根上涨日 (90 -> 100)，随后连跌 5 天 (100 -> 98.5 -> 97.2 -> 95.8 -> 94.5 -> 93.5，累跌 6.5%)
+        // 若只算最后 4 天 (98.5 -> 93.5 = 5.08%) 会低于 declineMinPct=6.0；
+        // 若错误把前置上涨日 (90 -> 100) 也算进连跌，则 refPrice 变成 90 (93.5 > 90，跌幅完全失真)。
+        List<KlineData> list = new ArrayList<>();
+        list.add(k(88, 91, 87, 90, 1000));   // 连跌前第 2 天
+        list.add(k(90, 101, 89, 100, 1000)); // 连跌前 1 天（上涨日 90->100，应作为基准峰值）
+        double[] closes = {98.5, 97.2, 95.8, 94.5, 93.5};
+        double prev = 100;
+        for (double c : closes) {
+            list.add(k(prev, prev + 0.3, c - 0.3, c, 1000));
+            prev = c;
+        }
+        list.add(k(94.5, 96.0, 94.3, 94.6, 1000)); // 反转日 (+1.18%)
+        KlineData entry = k(94.6, 95.6, 93.6, 94.6, 1000);
+        entry.setCloseTime(System.currentTimeMillis() + 60_000);
+        list.add(entry);
+
+        Map<String, Object> p = params();
+        p.put("declineMinDays", 4);
+        p.put("declineMinPct", 6.0);
+        p.put("declineMaxPct", 10.0);
+
+        List<AnalysisReport.CoinAnalysis> matched = analyzer.doAnalyze(Map.of("EXT5USDT", list), p);
+        assertEquals(1, matched.size(), "应向前扩展识别出完整 5 天连跌 (累跌 6.5%)");
+        assertTrue(matched.get(0).getDetail().contains("连跌5天累跌6.5%"),
+                "应精确停在峰值 100 处而非跨入前置上涨日, 实际=" + matched.get(0).getDetail());
+    }
+
+    @Test
+    void doesNotCountPriorUpDayAsDeclineDay() {
+        // 前置上涨日 (80 -> 100)，随后仅连跌 4 天 (100 -> 98 -> 96 -> 94 -> 92，累跌 8.0%)
+        List<KlineData> list = new ArrayList<>();
+        list.add(k(78, 81, 77, 80, 1000));
+        list.add(k(80, 101, 79, 100, 1000)); // 上涨日 80 -> 100
+        double[] closes = {98, 96, 94, 92};
+        double prev = 100;
+        for (double c : closes) {
+            list.add(k(prev, prev + 0.3, c - 0.3, c, 1000));
+            prev = c;
+        }
+        list.add(k(93.0, 94.5, 92.8, 93.2, 1000)); // 反转日 (+1.30%)
+        KlineData entry = k(93.2, 94.0, 92.5, 93.2, 1000);
+        entry.setCloseTime(System.currentTimeMillis() + 60_000);
+        list.add(entry);
+
+        List<AnalysisReport.CoinAnalysis> matched = analyzer.doAnalyze(Map.of("FOURUSDT", list), params());
+        assertEquals(1, matched.size());
+        assertTrue(matched.get(0).getDetail().contains("连跌4天累跌8.0%"),
+                "前置上涨日不应被计入连跌天数, 实际=" + matched.get(0).getDetail());
+    }
+
+    @Test
+    void filtersIlliquidCoinsAndWarnsOnSystemicMarketWideTriggers() {
+        Map<String, Object> strict = params();
+        strict.put("minLiquidityUsdt", 2_000_000.0);
+        // buildSeries 默认成交额仅 1000 U < 200 万 U 门槛 -> 应被过滤
+        assertTrue(analyzer.doAnalyze(Map.of("ZOMBIEUSDT", buildSeries(true)), strict).isEmpty());
+
+        // 同日集中命中 >= 30 个合约时，报告描述应自动追加系统性普跌高相关性风险提示
+        List<AnalysisReport.CoinAnalysis> crowd = new ArrayList<>();
+        for (int i = 0; i < 30; i++) {
+            crowd.add(AnalysisReport.CoinAnalysis.builder().symbol("C" + i + "USDT").build());
+        }
+        AnalysisReport report = analyzer.buildReport(500, crowd, params());
+        assertTrue(report.getDescription().contains("[系统性普跌预警"), report.getDescription());
+    }
 }

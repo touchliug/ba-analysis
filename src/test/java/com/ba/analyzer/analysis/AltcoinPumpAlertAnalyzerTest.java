@@ -115,4 +115,37 @@ class AltcoinPumpAlertAnalyzerTest {
                 r.get(0).getDetail().contains("O0"),
                 "滞后超过 1.5 天的旧 OI 不应计入 OI 蓄力分: " + r.get(0).getDetail());
     }
+
+    @Test
+    void decouplesPreBreakoutAccumulationFromLatestPumpBarAndUsesTakerBuy() {
+        // 1) 前 6 天全部阴跌(无吃货)，第 7 天单根大阳线爆量：吃货比只看蓄力前 6 天，应得 S0 而非被当根大阳线拉成满分追高
+        List<KlineData> chaseList = new ArrayList<>();
+        for (int i = 0; i < 6; i++) chaseList.add(k(1.05, 1.06, 0.99, 1.00, 1_000_000));
+        chaseList.add(k(1.00, 1.35, 0.99, 1.32, 20_000_000));
+
+        List<AnalysisReport.CoinAnalysis> chase = analyzer.doAnalyze(Map.of("CHASEUSDT", chaseList), params());
+        assertEquals(1, chase.size());
+        org.junit.jupiter.api.Assertions.assertTrue(chase.get(0).getDetail().contains("S0"),
+                "前6天阴跌不应因最后1根大阳线伪造高吃货分: " + chase.get(0).getDetail());
+
+        // 2) 前 6 天虽然收小阴/平盘，但 taker_buy_quote 占比高达 75%（真实盘口暗中吃货）-> 应拿满 S30 分
+        List<KlineData> stealthList = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            KlineData kd = k(1.01, 1.02, 0.99, 1.00, 3_000_000);
+            kd.setTakerBuyQuoteAssetVolume("2250000"); // 75% 主动买盘 -> buy/sell = 3.0 > 2.5
+            stealthList.add(kd);
+        }
+        KlineData trig = k(1.00, 1.12, 0.99, 1.10, 9_000_000);
+        trig.setTakerBuyQuoteAssetVolume("6000000");
+        stealthList.add(trig);
+
+        Map<String, Object> strictParams = params();
+        strictParams.put("minLiquidityUsdt", 2_000_000.0);
+        List<AnalysisReport.CoinAnalysis> stealth = analyzer.doAnalyze(Map.of("STEALTHUSDT", stealthList), strictParams);
+        assertEquals(1, stealth.size());
+        org.junit.jupiter.api.Assertions.assertTrue(stealth.get(0).getDetail().contains("S30"),
+                "蓄力期高 taker_buy_quote 主动买盘应识别为满分吃货: " + stealth.get(0).getDetail());
+        org.junit.jupiter.api.Assertions.assertTrue(stealth.get(0).getDetail().contains("分位"),
+                stealth.get(0).getDetail());
+    }
 }

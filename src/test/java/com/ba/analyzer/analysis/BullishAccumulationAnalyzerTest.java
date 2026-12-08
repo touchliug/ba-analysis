@@ -225,4 +225,29 @@ class BullishAccumulationAnalyzerTest {
         List<AnalysisReport.CoinAnalysis> r = analyzer.doAnalyze(Map.of("STALEUSDT", list), defaultParams());
         assertTrue(r.isEmpty(), "滞后超过1.5天的旧OI数据不应触发首波OI潜伏");
     }
+
+    @Test
+    void rejectsChristmasTreeRoundTripBelowWaveOrigin() {
+        // 从 1.00 拉升至 2.00 (+100%)，随后一路阴跌穿起涨点跌到 0.95：
+        // 虽然距最高点 2.00 的回撤为 52.5% (仍在 25%~55% 区间内) 且极度缩量，但已跌穿前波起涨点 1.00，属于庄家出清形态，应剔除
+        List<KlineData> list = new ArrayList<>();
+        for (int i = 0; i < 43; i++) list.add(k(1.00, 1.02, 0.98, 1.00, 10_000_000));
+        double[] pump = {1.20, 1.40, 1.65, 1.85, 2.00};
+        double prev = 1.00;
+        for (double c : pump) {
+            list.add(k(prev, c * 1.01, prev * 0.99, c, 200_000_000));
+            prev = c;
+        }
+        double[] bleed = {1.70, 1.45, 1.25, 1.12, 1.03, 0.98, 0.95};
+        for (double c : bleed) {
+            list.add(k(prev, prev * 1.01, c * 0.99, c, 20_000_000));
+            prev = c;
+        }
+        for (int i = 0; i < 5; i++) {
+            list.add(k(0.94, 0.96, 0.93, 0.95, 5_000_000));
+        }
+
+        List<AnalysisReport.CoinAnalysis> r = analyzer.doAnalyze(Map.of("ROUNDTRIPUSDT", list), defaultParams());
+        assertTrue(r.isEmpty(), "跌穿前波起涨点的圣诞树归零形态不应进入二波缩量观察池");
+    }
 }

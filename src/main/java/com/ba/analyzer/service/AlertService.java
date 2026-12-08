@@ -114,7 +114,10 @@ public class AlertService {
 
                 double quote24h = 0;
                 for (int q = j - 23; q <= j; q++) quote24h += b.get(q)[2];
-                double avgHourly = quote24h / 24;
+                // 量比基准用前 24 根小时线（不含当根 j），避免爆量当根把分母同步拉高而锁死在 24x 上限
+                double prevQuote24h = 0;
+                for (int q = j - 24; q < j; q++) prevQuote24h += b.get(q)[2];
+                double avgHourly = prevQuote24h / 24;
                 double volRatio = avgHourly > 0 ? vol1h / avgHourly : 0;
 
                 if (quote24h < MIN_QUOTE_24H && vol1h < MIN_QUOTE_1H) continue;

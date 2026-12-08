@@ -59,7 +59,8 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
                 "lowPricePercentile", cfg.getLowPricePercentile(),
                 "wickBodyRatio", cfg.getWickBodyRatio(),
                 "silentBuyerRatio", cfg.getSilentBuyerRatio(),
-                "maxDrawdownPercent", cfg.getMaxDrawdownPercent());
+                "maxDrawdownPercent", cfg.getMaxDrawdownPercent(),
+                "minLiquidityUsdt", cfg.getMinLiquidityUsdt());
     }
 
     @Override
@@ -73,7 +74,8 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
                 "lowPricePercentile", getDoubleParam(requestParams, "lowPricePercentile", cfg.getLowPricePercentile()),
                 "wickBodyRatio", getDoubleParam(requestParams, "wickBodyRatio", cfg.getWickBodyRatio()),
                 "silentBuyerRatio", getDoubleParam(requestParams, "silentBuyerRatio", cfg.getSilentBuyerRatio()),
-                "maxDrawdownPercent", getDoubleParam(requestParams, "maxDrawdownPercent", cfg.getMaxDrawdownPercent()));
+                "maxDrawdownPercent", getDoubleParam(requestParams, "maxDrawdownPercent", cfg.getMaxDrawdownPercent()),
+                "minLiquidityUsdt", getDoubleParam(requestParams, "minLiquidityUsdt", cfg.getMinLiquidityUsdt()));
     }
 
     @Override
@@ -87,8 +89,9 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
         s.put("volumeExpansionRatio", Analyzer.param("double", "量能扩张倍数阈值", c.getVolumeExpansionRatio()));
         s.put("lowPricePercentile", Analyzer.param("double", "低价分位数阈值", c.getLowPricePercentile()));
         s.put("wickBodyRatio", Analyzer.param("double", "下影线/实体最小倍数", c.getWickBodyRatio()));
-        s.put("silentBuyerRatio", Analyzer.param("double", "吃货比(阳量/阴量)阈值", c.getSilentBuyerRatio()));
+        s.put("silentBuyerRatio", Analyzer.param("double", "吃货比(蓄力期主动买/主动卖或阳量/阴量)阈值", c.getSilentBuyerRatio()));
         s.put("maxDrawdownPercent", Analyzer.param("double", "窗口最大回撤上限%", c.getMaxDrawdownPercent()));
+        s.put("minLiquidityUsdt", Analyzer.param("double", "日均成交额下限(USDT, 0=不过滤)", c.getMinLiquidityUsdt()));
         return s;
     }
 
@@ -127,6 +130,7 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
         double wickBodyRatio = (double) params.get("wickBodyRatio");
         double silentBuyerRatioThreshold = (double) params.get("silentBuyerRatio");
         double maxDrawdownPercent = (double) params.get("maxDrawdownPercent");
+        double minLiquidityUsdt = getDoubleParam(params, "minLiquidityUsdt", 0.0);
 
         List<AnalysisReport.CoinAnalysis> matched = new ArrayList<>();
 
@@ -134,6 +138,14 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
             String symbol = entry.getKey();
             List<KlineData> klines = entry.getValue();
             if (klines.size() < days) continue;
+
+            // === Gate 0: 流动性门槛 ===
+            if (minLiquidityUsdt > 0) {
+                int liqFrom = Math.max(0, klines.size() - 20);
+                double avgLiq = klines.subList(liqFrom, klines.size()).stream()
+                        .mapToDouble(KlineData::getQuoteVolume).average().orElse(0);
+                if (avgLiq < minLiquidityUsdt) continue;
+            }
 
             List<KlineData> recentKlines = klines.subList(klines.size() - days, klines.size());
             double startPrice = recentKlines.get(0).getOpenPrice();
@@ -157,11 +169,13 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
             double minLow = recentKlines.stream().mapToDouble(KlineData::getLowPrice).min().orElse(0);
             List<KlineData> historicalKlines = klines.subList(0, klines.size() - days);
 
-            // Pre-compute commonly used values
+            // Pre-compute commonly used values: 蓄力期与最新起爆根严格解耦，避免单根已暴涨大阳线自拉吃货比变成事后追高
             KlineData latest = recentKlines.get(recentKlines.size() - 1);
-            double recentAvgVol = recentKlines.stream().mapToDouble(KlineData::getQuoteVolume).average().orElse(0);
-            double volExpansion = recentAvgVol > 0 ? latest.getQuoteVolume() / recentAvgVol : 1.0;
-            double silentRatio = calcSilentBuyerRatio(recentKlines);
+            List<KlineData> accumKlines = recentKlines.size() > 1
+                    ? recentKlines.subList(0, recentKlines.size() - 1) : recentKlines;
+            double priorAvgVol = accumKlines.stream().mapToDouble(KlineData::getQuoteVolume).average().orElse(0);
+            double volExpansion = priorAvgVol > 0 ? latest.getQuoteVolume() / priorAvgVol : 1.0;
+            double silentRatio = calcSilentBuyerRatio(accumKlines);
 
             // ========================
             // S — 吃货比 (0-30): 最强预测因子 r=+0.239
@@ -229,6 +243,7 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
             }
 
             String pattern = priceChange > 5 ? "趋势延续" : priceChange < -3 ? "超跌反弹" : "蓄力突破";
+            double pricePercentile = calcClosePercentile(historicalKlines, endPrice);
 
             matched.add(AnalysisReport.CoinAnalysis.builder()
                     .symbol(symbol)
@@ -236,11 +251,11 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
                     .changePercent(priceChange)
                     .score(totalScore)
                     .detail(String.format(
-                            "预警%d S%d V%d B%d O%d P%d W%d | %s 吃货%.2f 放量%.1fx 起爆[实体%.0f%% 收盘%.0f%%] OI%+.1f%%连增%d天 低%.1f%% 针%d 回撤%.1f%%",
+                            "预警%d S%d V%d B%d O%d P%d W%d | %s 吃货%.2f 放量%.1fx 起爆[实体%.0f%% 收盘%.0f%%] OI%+.1f%%连增%d天 分位%.0f%% 涨跌%+.1f%% 针%d 回撤%.1f%%",
                             totalScore, sScore, vScore, bScore, oScore, pScore, wScore,
                             pattern, silentRatio, volExpansion,
                             bodyRatio * 100, latestClosePos * 100,
-                            oiChange, oiConsecutive, priceChange, wickCount, drawdown))
+                            oiChange, oiConsecutive, pricePercentile, priceChange, wickCount, drawdown))
                     .build());
         }
         return matched;
@@ -317,16 +332,45 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
         return count;
     }
 
+    private double calcClosePercentile(List<KlineData> historicalKlines, double currentPrice) {
+        if (historicalKlines.isEmpty()) return 50.0;
+        long leCount = historicalKlines.stream()
+                .filter(k -> k.getClosePrice() <= currentPrice)
+                .count();
+        return leCount * 100.0 / historicalKlines.size();
+    }
+
     // ========================
-    // Silent buyer ratio
+    // Silent buyer ratio (优先采用 taker_buy_quote 真实主动买盘流向，兼容无该字段时的阴阳量回退)
     // ========================
     private double calcSilentBuyerRatio(List<KlineData> klines) {
-        double upVol = 0, downVol = 0;
+        double buyVol = 0, sellVol = 0;
         for (KlineData k : klines) {
-            if (k.getClosePrice() > k.getOpenPrice()) upVol += k.getQuoteVolume();
-            else downVol += k.getQuoteVolume();
+            double qv = k.getQuoteVolume();
+            if (qv <= 0) continue;
+            double takerBuy = parseDoubleSafe(k.getTakerBuyQuoteAssetVolume());
+            if (takerBuy > 0 && takerBuy <= qv) {
+                buyVol += takerBuy;
+                sellVol += Math.max(0, qv - takerBuy);
+            } else if (k.getClosePrice() > k.getOpenPrice()) {
+                buyVol += qv;
+            } else if (k.getClosePrice() < k.getOpenPrice()) {
+                sellVol += qv;
+            } else {
+                buyVol += qv * 0.5;
+                sellVol += qv * 0.5;
+            }
         }
-        if (downVol > 0) return upVol / downVol;
-        return upVol > 0 ? 10.0 : 0;
+        if (sellVol > 0) return buyVol / sellVol;
+        return buyVol > 0 ? 10.0 : 0;
+    }
+
+    private static double parseDoubleSafe(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        try {
+            return Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 }

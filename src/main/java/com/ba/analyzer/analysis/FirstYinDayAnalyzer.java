@@ -3,6 +3,7 @@ package com.ba.analyzer.analysis;
 import com.ba.analyzer.config.AppProperties;
 import com.ba.analyzer.model.AnalysisReport;
 import com.ba.analyzer.model.KlineData;
+import com.ba.analyzer.model.OpenInterestData;
 import com.ba.analyzer.service.DataFetchService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -56,6 +57,7 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
         s.put("stopBufferPct", Analyzer.param("double", "止损: 冲高最高价上方缓冲%", c.getStopBufferPct()));
         s.put("maxStopLossPct", Analyzer.param("double", "入场到止损距离上限%, 超出不输出(0=不限)", c.getMaxStopLossPct()));
         s.put("minScore", Analyzer.param("int", "见顶强度分最低分(0-100, 0=不过滤)", c.getMinScore()));
+        s.put("minFundingRate", Analyzer.param("double", "最低允许资金费率(如-0.001=-0.1%, 低于此值防逼空不做空)", c.getMinFundingRate()));
         return s;
     }
 
@@ -85,7 +87,8 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
                 "takeProfitPct", cfg.getTakeProfitPct(),
                 "stopBufferPct", cfg.getStopBufferPct(),
                 "maxStopLossPct", cfg.getMaxStopLossPct(),
-                "minScore", cfg.getMinScore());
+                "minScore", cfg.getMinScore(),
+                "minFundingRate", cfg.getMinFundingRate());
     }
 
     @Override
@@ -99,7 +102,8 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
                 "takeProfitPct", getDoubleParam(requestParams, "takeProfitPct", cfg.getTakeProfitPct()),
                 "stopBufferPct", getDoubleParam(requestParams, "stopBufferPct", cfg.getStopBufferPct()),
                 "maxStopLossPct", getDoubleParam(requestParams, "maxStopLossPct", cfg.getMaxStopLossPct()),
-                "minScore", getIntParam(requestParams, "minScore", cfg.getMinScore()));
+                "minScore", getIntParam(requestParams, "minScore", cfg.getMinScore()),
+                "minFundingRate", getDoubleParam(requestParams, "minFundingRate", cfg.getMinFundingRate()));
     }
 
     @Override
@@ -136,8 +140,16 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
         double stopBufferPct = (double) params.get("stopBufferPct");
         double maxStopLossPct = (double) params.get("maxStopLossPct");
         int minScore = (int) params.get("minScore");
+        double minFundingRate = params.containsKey("minFundingRate")
+                ? ((Number) params.get("minFundingRate")).doubleValue() : -0.001;
 
         long now = System.currentTimeMillis();
+        List<String> symbols = new ArrayList<>(klineMap.keySet());
+        Map<String, List<OpenInterestData>> oiMap = dataFetchService.fetchOpenInterestHistoryBatch(symbols, 3);
+        if (oiMap == null) oiMap = Map.of();
+        Map<String, Double> fundingMap = dataFetchService.getLastFundingRates();
+        if (fundingMap == null) fundingMap = Map.of();
+
         List<AnalysisReport.CoinAnalysis> matched = new ArrayList<>();
 
         for (Map.Entry<String, List<KlineData>> entry : klineMap.entrySet()) {
@@ -158,7 +170,18 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
             KlineData yin = klines.get(yinIdx);
             // 日线同步滞后时最新已收盘根不是"昨天", 信号会错位 → 跳过
             if (yin.getCloseTime() > 0 && now - yin.getCloseTime() > DAY_MS) continue;
+            // 若新交易日已过去超过 2 小时仍无当日未收盘 K 线, 说明合约已停牌/下架或断流, 不可用昨日收盘入场
+            if (current == null && yin.getCloseTime() > 0 && now - yin.getCloseTime() > 2 * 3_600_000L) continue;
             if (!isBearish(yin)) continue;
+
+            // ===== 逼空风险过滤: 重度负费率 或 "负费率 + 首阴逆势增仓" 多为庄家洗盘诱空 =====
+            Double fundingRate = fundingMap.get(symbol);
+            if (fundingRate != null && fundingRate < minFundingRate) continue;
+            Double yinOiChangePct = calcYinOiChangePct(oiMap.get(symbol), yin.getCloseTime());
+            if (fundingRate != null && fundingRate < -0.0003
+                    && yinOiChangePct != null && yinOiChangePct >= 3.0) {
+                continue;
+            }
 
             KlineData lastRise = klines.get(yinIdx - 1);
             if (!isBullish(lastRise)) continue;
@@ -205,7 +228,7 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
             double targetPrice = entryPrice * (1 - takeProfitPct / 100);
             double riskReward = takeProfitPct / stopPct;
 
-            TopScore s = scoreTop(totalRise, yinDrop, upperWick, volRatio);
+            TopScore s = scoreTop(totalRise, yinDrop, upperWick, volRatio, yinOiChangePct, fundingRate);
             if (minScore > 0 && s.total < minScore) continue;
 
             Map<String, Object> breakdown = new LinkedHashMap<>();
@@ -213,9 +236,11 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
             breakdown.put("yin", s.yinScore);
             breakdown.put("wick", s.wickScore);
             breakdown.put("volume", s.volumeScore);
+            breakdown.put("oiAndFunding", s.structureAdjust);
 
             String yinDate = Instant.ofEpochMilli(yin.getOpenTime())
                     .atOffset(ZoneOffset.ofHours(8)).format(DATE_FMT);
+            String structNote = buildStructureNote(yinOiChangePct, fundingRate);
 
             matched.add(AnalysisReport.CoinAnalysis.builder()
                     .symbol(symbol)
@@ -225,16 +250,44 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
                     .side("short")
                     .scoreBreakdown(breakdown)
                     .detail(String.format(
-                            "[%s] 连涨%d天累涨%.1f%% 首阴跌%.1f%%(量比%.1fx 上影%.0f%%) "
-                                    + "见顶分%d(超涨%d/阴线%d/上影%d/放量%d) "
+                            "[%s] 连涨%d天累涨%.1f%% 首阴跌%.1f%%(量比%.1fx 上影%.0f%%)%s "
+                                    + "见顶分%d(超涨%d/阴线%d/上影%d/放量%d%s) "
                                     + "| 做空 入场%.4f(%s) 止盈%.4f(-%.0f%%) 止损%.4f(+%.1f%%) 盈亏比%.1f",
-                            yinDate, runDays, totalRise, yinDrop, volRatio, upperWick * 100,
+                            yinDate, runDays, totalRise, yinDrop, volRatio, upperWick * 100, structNote,
                             s.total, s.riseScore, s.yinScore, s.wickScore, s.volumeScore,
+                            s.structureAdjust == 0 ? "" : String.format("/结构%+d", s.structureAdjust),
                             entryPrice, nextOpen ? "次日开盘" : "首阴收盘",
                             targetPrice, takeProfitPct, stopPrice, stopPct, riskReward))
                     .build());
         }
         return matched;
+    }
+
+    private static Double calcYinOiChangePct(List<OpenInterestData> ois, long yinCloseTime) {
+        if (ois == null || ois.size() < 2) return null;
+        OpenInterestData latest = ois.get(ois.size() - 1);
+        OpenInterestData prev = ois.get(ois.size() - 2);
+        if (latest.getTimestamp() > 0 && yinCloseTime > 0
+                && Math.abs(latest.getTimestamp() - yinCloseTime) > DAY_MS * 3 / 2) {
+            return null;
+        }
+        double prevVal = prev.getOpenInterestValue();
+        double lastVal = latest.getOpenInterestValue();
+        if (prevVal <= 0) return null;
+        return (lastVal / prevVal - 1) * 100.0;
+    }
+
+    private static String buildStructureNote(Double yinOiChangePct, Double fundingRate) {
+        StringBuilder sb = new StringBuilder();
+        if (yinOiChangePct != null) {
+            sb.append(String.format(" OI%+.1f%%", yinOiChangePct));
+            if (yinOiChangePct <= -5.0) sb.append("[多头平仓]");
+            else if (yinOiChangePct >= 5.0) sb.append("[增仓谨慎]");
+        }
+        if (fundingRate != null) {
+            sb.append(String.format(" 费率%+.4f%%", fundingRate * 100));
+        }
+        return sb.toString();
     }
 
     private static boolean isBullish(KlineData k) {
@@ -245,16 +298,22 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
         return k.getClosePrice() < k.getOpenPrice();
     }
 
-    /** 见顶强度分拆解。total = 超涨(30)+首阴力度(25)+上影(20)+放量(25)。 */
+    /** 见顶强度分拆解。total = clamp(超涨(30)+首阴力度(25)+上影(20)+放量(25)+OI与费率结构修正, 0, 100)。 */
     static class TopScore {
         int riseScore;
         int yinScore;
         int wickScore;
         int volumeScore;
+        int structureAdjust;
         int total;
     }
 
     static TopScore scoreTop(double totalRise, double yinDrop, double upperWick, double volRatio) {
+        return scoreTop(totalRise, yinDrop, upperWick, volRatio, null, null);
+    }
+
+    static TopScore scoreTop(double totalRise, double yinDrop, double upperWick, double volRatio,
+                             Double yinOiChangePct, Double fundingRate) {
         TopScore s = new TopScore();
         // 超涨越多, 获利盘回吐压力越大
         if (totalRise >= 60) s.riseScore = 30;
@@ -276,7 +335,20 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
         else if (volRatio >= 1.5) s.volumeScore = 18;
         else if (volRatio >= 1.0) s.volumeScore = 10;
         else s.volumeScore = 3;
-        s.total = s.riseScore + s.yinScore + s.wickScore + s.volumeScore;
+
+        int adjust = 0;
+        if (yinOiChangePct != null) {
+            if (yinOiChangePct <= -8.0) adjust += 10;      // 首阴大幅减仓 = 主力平多派发确认
+            else if (yinOiChangePct <= -3.0) adjust += 5;
+            else if (yinOiChangePct >= 5.0) adjust -= 10;  // 首阴逆势大幅增仓 = 警惕对手盘换手/洗盘
+        }
+        if (fundingRate != null) {
+            if (fundingRate >= 0.0005) adjust += 5;        // 多头高费率拥挤
+            else if (fundingRate <= -0.0003) adjust -= 8;  // 负费率空头偏拥挤
+        }
+        s.structureAdjust = adjust;
+        int raw = s.riseScore + s.yinScore + s.wickScore + s.volumeScore + adjust;
+        s.total = Math.max(0, Math.min(100, raw));
         return s;
     }
 }

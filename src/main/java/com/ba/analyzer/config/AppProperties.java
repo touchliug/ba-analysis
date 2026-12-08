@@ -135,6 +135,8 @@ public class AppProperties {
         private double maxStopLossPct = 15.0;
         // 见顶强度分最低分(0-100), 0=不过滤仅排序
         private int minScore = 0;
+        // 资金费率下限(小数, 如 -0.001 = -0.10%): 低于此值说明空头极度拥挤处于重度负费率逼空局, 禁止做空
+        private double minFundingRate = -0.001;
     }
 
     /** N日区间: 合并原 N日高低点 + N日最低。列出区间高低点、现价位置, 标记豹子号/整数关口。 */
@@ -164,6 +166,8 @@ public class AppProperties {
         // 单日增仓占比上限(0-1]: 最大单日增仓 / 全部增仓日合计。
         // 超过该值说明增幅集中在单日(爆仓/对锁等一次性事件), 不算持续建仓; <=0 关闭该过滤。
         private double maxSingleDayOiShare = 0.5;
+        // 日均成交额下限(USDT, 0=不过滤; 配置文件默认 200 万 U)
+        private double minLiquidityUsdt = 0.0;
     }
 
     @Data
@@ -180,6 +184,8 @@ public class AppProperties {
         private double silentBuyerRatio = 1.3;
         // 窗口内最大回撤上限(%), 排除仍在暴跌的币
         private double maxDrawdownPercent = 25.0;
+        // 日均成交额下限(USDT, 0=不过滤; 配置文件默认 200 万 U)
+        private double minLiquidityUsdt = 0.0;
     }
 
     @Data
@@ -204,6 +210,8 @@ public class AppProperties {
         // 反转质量评分最低分(0-100): 低于此分的信号过滤掉 (0=不过滤,仅排序)。
         // 回测(2739笔)显示: >=55胜率55%, >=65胜率60%, >=75胜率62%。生产默认55。
         private int qualityMinScore = 55;
+        // 日均成交额下限(USDT, 0=不过滤; 配置文件默认 200 万 U)
+        private double minLiquidityUsdt = 0.0;
     }
 
     @Data
@@ -217,6 +225,8 @@ public class AppProperties {
         private int takerWeight = 35;        // taker 主动买盘占优
         private int divergenceWeight = 25;   // 大户进 + 散户退 背离
         private double takerBullishMin = 1.0; // taker 买卖比超过此值算买盘占优
+        private int takerAvgBars = 3;         // 取最近 N 根 taker 均值平滑单小时噪音
+        private double takerSaturationSpan = 0.5; // 高出 takerBullishMin 多少即拿满分(默认0.5 -> 1.5满分)
     }
 
     /** 连续扫描通用配置: 周期(1d/1h) + 连续根数。 */
@@ -229,7 +239,8 @@ public class AppProperties {
 
     @Data
     public static class ScheduleConfig {
-        private String dailyAnalysis = "0 5 8 * * ?";
+        /** 08:15 运行: 等 ba-sync 在 08:10 同步完当日 1d OI 后再执行日线分析, 避免 OI 窗口滞后 1 天。 */
+        private String dailyAnalysis = "0 15 8 * * ?";
         private String shortTermAnalysis = "0 */5 * * * ?";
         /** 整点后 10 分钟: 等 ba-sync 把上一个整点的 1h OI 写入库。 */
         private String hourlyScan = "0 10 * * * ?";
@@ -245,6 +256,10 @@ public class AppProperties {
         private boolean enabled = true;
         @Min(2)
         private int periods = 4;
+        /** 24h 成交额下限(USDT, 0=不过滤; 配置文件默认 200 万 U)。 */
+        private double minQuoteVolume24h = 0.0;
+        /** 连阳窗口累计最小涨幅(%, 0=不过滤; 配置文件默认 1.5%)。 */
+        private double minPriceChangePercent = 0.0;
     }
 
     /** 4h K 线连涨后台监控与邮件告警。 */
@@ -253,6 +268,10 @@ public class AppProperties {
         private boolean enabled = true;
         @Min(2)
         private int periods = 2;
+        /** 24h 成交额下限(USDT, 0=不过滤; 配置文件默认 200 万 U)。 */
+        private double minQuoteVolume24h = 0.0;
+        /** 连涨窗口累计最小涨幅(%, 0=不过滤; 配置文件默认 2.0%)。 */
+        private double minWindowChangePercent = 0.0;
         private MailConfig mail = new MailConfig();
 
         @Data
@@ -294,6 +313,8 @@ public class AppProperties {
         private double minVolumeMultiple = 10.0;
         /** 触发根涨幅下限 (%), 按 close/open。 */
         private double minChangePercent = 5.0;
+        /** 触发根收盘在当日振幅中的最低位置 (0-1, 0.55 表示收在上半区, 过滤冲高回落诱多长上影)。 */
+        private double minClosePosition = 0.55;
         /** 突破参考位: 前 N 个交易日最高价。 */
         private int breakoutDays = 20;
         /** true = 必须站上 N 日高才算 (纯放量不突破不出信号)。 */
@@ -311,6 +332,8 @@ public class AppProperties {
         private int flagBars = 10;
         /** 旗形振幅上限 (%), (高-低)/低。 */
         private double maxFlagRangePercent = 8.0;
+        /** 旗形下沿距近 N 日波段最高价的最大回撤上限 (%), 防止把暴跌腰斩后的半山腰下跌中继误判为高位旗形。 */
+        private double maxPullbackFromPeakPercent = 20.0;
         /** 突破根量能 / 旗形均量 >= 此倍数。 */
         private double minBreakoutVolumeMultiple = 1.5;
         /** 目标 = 旗形上沿 + 旗高 × 此倍数 (measured move)。 */
@@ -348,6 +371,10 @@ public class AppProperties {
         private int topRiseLookback = 6;
         /** OI 24h 变化下限 (%), 低于此值说明在去杠杆。 */
         private double minOiChange24hPercent = -5.0;
+        /** 24h 最大允许跌幅 (%), 过滤单边阴跌通道里做市商被动接多造成的假大户多头信号。 */
+        private double maxPriceDrop24hPercent = 8.0;
+        /** 近 6h 最大允许跌幅 (%), 要求短期价格止跌企稳而非正在加速破位。 */
+        private double maxPriceDrop6hPercent = 3.0;
     }
 
     @Data

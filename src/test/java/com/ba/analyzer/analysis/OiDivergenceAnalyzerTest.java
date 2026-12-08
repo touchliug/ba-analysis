@@ -148,4 +148,19 @@ class OiDivergenceAnalyzerTest {
         assertEquals(230.0 / 250.0, share, 1e-9);
         assertEquals(1.0, OiDivergenceAnalyzer.maxSingleDayIncreaseShare(oi(1000, 900, 800, 700)), 1e-9);
     }
+
+    @Test
+    void detectsStealthLongAccumulationWhenMildDipHasStrongTakerBuying() {
+        // 价格微跌 -2% (100 -> 98)，若不看主动买盘会被粗暴归为偏空；但窗口内主动买入占比达 58%，实为压盘吸筹
+        List<KlineData> klines = closes(100, 99.5, 99.0, 98.0);
+        for (KlineData k : klines) {
+            k.setQuoteAssetVolume("5000000");
+            k.setTakerBuyQuoteAssetVolume("2900000"); // 58% 主动买入
+        }
+        AnalysisReport r = run(klines, oi(1000, 1080, 1150, 1250), -0.0002);
+
+        assertEquals(1, r.getMatchedCount());
+        assertEquals("long", r.getCoins().get(0).getSide());
+        assertTrue(r.getCoins().get(0).getDetail().contains("[偏多·逆势吸筹]"), r.getCoins().get(0).getDetail());
+    }
 }

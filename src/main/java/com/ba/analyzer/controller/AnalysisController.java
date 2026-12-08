@@ -62,26 +62,22 @@ public class AnalysisController {
         // enabled 开关只控制定时批次是否自动运行; 手动触发(/run 与 /sync)对禁用的分析器同样放行,
         // 两个端点语义一致 —— 此前 /run 拦禁用而 /sync 不拦, 前端实际一直在"绕过"该检查。
         if (analysisScheduler.isRunning(name)) {
-            Map<String, Object> result = new HashMap<>();
-            result.put("status", "running");
-            result.put("analyzer", name);
-            result.put("message", "分析器正在执行中，请稍后通过 /latest/" + name + " 查询结果");
-            return ResponseEntity.ok(result);
+            return runningResponse(name);
         }
 
-        AtomicLong lastTime = lastSyncTime.computeIfAbsent(name, k -> new AtomicLong(0));
-        long now = System.currentTimeMillis();
-        if (now - lastTime.get() < RATE_LIMIT_MS) {
+        long retryAfterMs = tryAcquireRateLimit(name);
+        if (retryAfterMs > 0) {
             Map<String, Object> result = new HashMap<>();
             result.put("status", "rate_limited");
             result.put("analyzer", name);
-            result.put("retryAfter", (RATE_LIMIT_MS - (now - lastTime.get())) / 1000);
+            result.put("retryAfter", retryAfterMs / 1000);
             result.put("message", "请求过于频繁，请稍后重试");
             return ResponseEntity.status(429).body(result);
         }
-        lastTime.set(now);
 
-        analysisScheduler.runAsync(name, analyzer);
+        if (!analysisScheduler.tryRunAsync(name, analyzer)) {
+            return runningResponse(name);
+        }
 
         Map<String, Object> result = new HashMap<>();
         result.put("status", "started");
@@ -109,12 +105,9 @@ public class AnalysisController {
         log.info("Sync run: {}, bodyParams: {}, queryParams: {}, mergedParams: {}",
                 analyzer.getName(), bodyParams, queryParams, params);
 
-        AtomicLong lastTime = lastSyncTime.computeIfAbsent(name, k -> new AtomicLong(0));
-        long now = System.currentTimeMillis();
-        if (now - lastTime.get() < RATE_LIMIT_MS) {
+        if (tryAcquireRateLimit(name) > 0) {
             return ResponseEntity.status(429).body(null);
         }
-        lastTime.set(now);
 
         try {
             List<String> symbols = symbolService.getSymbolNames();
@@ -163,6 +156,35 @@ public class AnalysisController {
     @GetMapping("/symbols")
     public ResponseEntity<List<String>> getSymbols() {
         return ResponseEntity.ok(symbolService.getSymbolNames());
+    }
+
+    private ResponseEntity<Map<String, Object>> runningResponse(String name) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("status", "running");
+        result.put("analyzer", name);
+        result.put("message", "分析器正在执行中，请稍后通过 /latest/" + name + " 查询结果");
+        return ResponseEntity.ok(result);
+    }
+
+    /**
+     * 使用 CAS 原子抢占限流窗口，消除 check-then-set 竞态。
+     *
+     * @return 0 表示抢占成功；&gt;0 表示距离可重试还剩的毫秒数（触发限流）
+     */
+    private long tryAcquireRateLimit(String name) {
+        AtomicLong lastTime = lastSyncTime.computeIfAbsent(name, k -> new AtomicLong(0));
+        while (true) {
+            long now = System.currentTimeMillis();
+            long prev = lastTime.get();
+            long elapsed = now - prev;
+            if (prev > 0 && elapsed < RATE_LIMIT_MS) {
+                return RATE_LIMIT_MS - elapsed;
+            }
+            long next = Math.max(now, 1L);
+            if (lastTime.compareAndSet(prev, next)) {
+                return 0L;
+            }
+        }
     }
 
     private Map<String, Object> mergeParams(Map<String, Object> bodyParams, Map<String, String> queryParams) {

@@ -118,13 +118,42 @@ public class StageService {
         double drawdown = hi30 > 0 ? today.close() / hi30 - 1 : 0;
         double oiFromPeak = (oiPeak > 0 && !Double.isNaN(today.oi())) ? today.oi() / oiPeak - 1 : Double.NaN;
 
-        return new Feat(ret, ret7, z(d, i, x -> x.close()), zRatio(d, i),
+        return new Feat(ret, ret7, zRet(d, i), zRatio(d, i),
                 z(d, i, x -> x.low() > 0 ? (x.high() - x.low()) / x.low() : 0),
                 zOi(d, i), z(d, i, x -> x.funding()),
                 drawdown, oiFromPeak, today.funding(), today.topPos(), today.retail(), ret7 - btc[1]);
     }
 
     private interface Fn { double get(Day d); }
+
+    /** 单日涨跌幅相对自身 90 天历史的 z-score（修复原 z(close) 把价格高低分位误当单日涨跌幅的问题）。 */
+    private static double zRet(List<Day> d, int i) {
+        double cur = retAt(d, i);
+        if (Double.isNaN(cur)) return 0;
+        int from = Math.max(1, i - Z_WINDOW);
+        double sum = 0, sq = 0;
+        int c = 0;
+        for (int j = from; j < i; j++) {
+            double v = retAt(d, j);
+            if (Double.isNaN(v)) continue;
+            sum += v;
+            sq += v * v;
+            c++;
+        }
+        if (c < 20) return 0;
+        double mean = sum / c;
+        double var = sq / c - mean * mean;
+        if (var <= 0) return 0;
+        return (cur - mean) / Math.sqrt(var);
+    }
+
+    private static double retAt(List<Day> d, int i) {
+        if (i < 1) return Double.NaN;
+        double prev = d.get(i - 1).close();
+        double cur = d.get(i).close();
+        if (Double.isNaN(prev) || Double.isNaN(cur) || prev <= 0) return Double.NaN;
+        return cur / prev - 1;
+    }
 
     private static double z(List<Day> d, int i, Fn fn) {
         int from = Math.max(0, i - Z_WINDOW);
@@ -216,6 +245,8 @@ public class StageService {
         if (Math.abs(f.retZ()) < 0.8) test += 25;
         if (f.volRatioZ() > 1.5) test += 25;
         if (Math.abs(f.oiChgZ()) > 1.5) test += 20;
+        // 试盘的本质是宽幅震荡后收回（冲高回落/探底回升），若单日收盘大涨或大跌成趋势大实体，则属于拉升/砸盘而非试盘
+        if (Math.abs(f.retZ()) >= 1.8) test -= 30;
 
         if (Math.abs(f.retZ()) < 0.6) accum += 25;
         if (f.volRatioZ() < -1.0) { accum += 25; ev.add(String.format("地量 z=%.1f", f.volRatioZ())); }

@@ -259,4 +259,52 @@ class FourHourRiseAlertServiceTest {
         assertThat(r.maxPeriods()).isEqualTo(10);
         assertThat(FourHourRiseAlertService.clampPeriods(12)).isEqualTo(10);
     }
+
+    @Test
+    void concurrentScheduledScanAndManualRefreshSerializeAndSendSingleEmail() throws Exception {
+        long t0 = 100 * FOUR_HOUR_MS;
+        when(symbols.getSymbolNames()).thenReturn(List.of("BTCUSDT"));
+        java.util.concurrent.CountDownLatch inScan = new java.util.concurrent.CountDownLatch(1);
+        when(dataFetch.fetchKlines(anyList(), eq("4h"), anyInt())).thenAnswer(inv -> {
+            inScan.countDown();
+            Thread.sleep(200);
+            return Map.of("BTCUSDT", List.of(
+                    bar(t0 - 2 * FOUR_HOUR_MS, 100, 105, 1_000_000),
+                    bar(t0 - 1 * FOUR_HOUR_MS, 105, 110, 1_000_000)));
+        });
+        when(emailService.sendFourHourRiseEmail(anyString(), anyString()))
+                .thenReturn(new EmailNotificationService.SendOutcome(true, "已发送"));
+
+        Thread scheduled1 = new Thread(() -> service.runScheduledScanAndAlert());
+        scheduled1.start();
+        inScan.await();
+
+        // 并发的手动强制刷新应等待定时扫描的锁并复用结果，同时第二个并发定时触发不会重复发信
+        Thread manualRefresh = new Thread(() -> service.getLatest(2, true));
+        Thread scheduled2 = new Thread(() -> service.runScheduledScanAndAlert());
+        manualRefresh.start();
+        scheduled2.start();
+
+        scheduled1.join();
+        manualRefresh.join();
+        scheduled2.join();
+
+        verify(emailService, times(1)).sendFourHourRiseEmail(anyString(), anyString());
+    }
+
+    @Test
+    void filtersNoiseByLiquidityAndMinWindowChange() {
+        long t0 = 100 * FOUR_HOUR_MS;
+        when(symbols.getSymbolNames()).thenReturn(List.of("MICROUSDT"));
+        // 连收 2 根微阳 (+0.3%) 且 24h 成交额仅 50 万 U
+        when(dataFetch.fetchKlines(anyList(), eq("4h"), anyInt())).thenReturn(Map.of(
+                "MICROUSDT", List.of(
+                        bar(t0 - 2 * FOUR_HOUR_MS, 100.0, 100.1, 250_000),
+                        bar(t0 - 1 * FOUR_HOUR_MS, 100.1, 100.3, 250_000))));
+
+        props.getFourHourAlert().setMinQuoteVolume24h(2_000_000);
+        props.getFourHourAlert().setMinWindowChangePercent(2.0);
+
+        assertThat(service.scan(2).matchedCount()).isZero();
+    }
 }

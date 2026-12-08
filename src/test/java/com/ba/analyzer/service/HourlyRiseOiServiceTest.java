@@ -342,4 +342,50 @@ class HourlyRiseOiServiceTest {
         assertThat(r.periods()).isEqualTo(4);
         slow.join();
     }
+
+    @Test
+    void scheduledScanAndManualRefreshShareSlotLock() throws Exception {
+        long lastOpen = (System.currentTimeMillis() / H) * H - H;
+        java.util.concurrent.CountDownLatch inScheduledScan = new java.util.concurrent.CountDownLatch(1);
+        when(dataFetch.fetchKlines(anyList(), anyString(), anyInt())).thenAnswer(inv -> {
+            inScheduledScan.countDown();
+            Thread.sleep(250);
+            return Map.of("BTCUSDT", risingBars(4, lastOpen));
+        });
+        when(dataFetch.fetchOpenInterestHistoryBatch(anyList(), anyString(), anyInt()))
+                .thenReturn(Map.of("BTCUSDT", List.of(
+                        oi(lastOpen - 3 * H, 1_000, 5_000), oi(lastOpen + H, 1_100, 6_000))));
+
+        // 调度器正在执行 scan(4) 时，手动 refresh=true 应等待锁并直接复用刚完成的扫描结果，而不是并发再扫一次
+        Thread scheduled = new Thread(() -> service.scan(4));
+        scheduled.start();
+        inScheduledScan.await();
+
+        HourlyRiseOiService.ScanResult manual = service.getLatest(4, true);
+        scheduled.join();
+
+        assertThat(manual.matchedCount()).isEqualTo(1);
+        verify(dataFetch, times(1)).fetchKlines(anyList(), anyString(), anyInt());
+    }
+
+    @Test
+    void filtersByMinLiquidityAndMinPriceChangeWhenConfigured() {
+        long lastOpen = (System.currentTimeMillis() / H) * H - H;
+        long start = lastOpen - 3 * H;
+        stubData(risingBars(4, lastOpen), List.of(
+                oi(start, 1_000, 5_000), oi(lastOpen + H, 1_100, 6_000)));
+
+        com.ba.analyzer.config.AppProperties props = new com.ba.analyzer.config.AppProperties();
+        props.getHourlyScan().setMinQuoteVolume24h(10_000_000); // 样本 400 万 < 1000 万门槛
+        HourlyRiseOiService strictVol = new HourlyRiseOiService(
+                dataFetch, symbols, props, 5_000L, System::currentTimeMillis);
+        assertThat(strictVol.scan(4).matchedCount()).isZero();
+
+        props.getHourlyScan().setMinQuoteVolume24h(2_000_000);
+        props.getHourlyScan().setMinPriceChangePercent(6.0);    // 样本涨 +4% < 6% 门槛
+        assertThat(strictVol.scan(4).matchedCount()).isZero();
+
+        props.getHourlyScan().setMinPriceChangePercent(3.0);    // 样本 400 万 & +4% 均达标
+        assertThat(strictVol.scan(4).matchedCount()).isEqualTo(1);
+    }
 }

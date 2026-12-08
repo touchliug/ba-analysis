@@ -161,5 +161,35 @@ class FirstYinDayAnalyzerTest {
     void scoreTopTiers() {
         assertEquals(100, FirstYinDayAnalyzer.scoreTop(65, 11, 0.5, 2.5).total);
         assertEquals(16, FirstYinDayAnalyzer.scoreTop(10, 1, 0, 0.5).total);
+        // 首阴伴随 OI 大降(-10%) 与正费率拥挤(+0.06%) 加分，负费率与逆势增仓扣分
+        assertTrue(FirstYinDayAnalyzer.scoreTop(30, 4, 0.2, 1.2, -10.0, 0.0006).total
+                > FirstYinDayAnalyzer.scoreTop(30, 4, 0.2, 1.2, 6.0, -0.0004).total);
+    }
+
+    @Test
+    void vetoesShortSignalUnderHeavyNegativeFundingOrSqueezeOiTrap() {
+        when(dataFetchService.fetchDailyKlines(anyList(), anyInt()))
+                .thenReturn(Map.of("SQUEEZEUSDT", series(STANDARD, 113.5)));
+
+        // 1) 重度负费率 (-0.25% < -0.10%) 属于强庄逼空高危局 -> 禁止做空
+        when(dataFetchService.getLastFundingRates()).thenReturn(Map.of("SQUEEZEUSDT", -0.0025));
+        assertEquals(0, analyzer.analyze(List.of("SQUEEZEUSDT")).getMatchedCount());
+
+        // 2) 中度负费率 (-0.05%) + 首阴当天币本位 OI 逆势大增 (+8%) -> 洗盘诱空局 -> 禁止做空
+        when(dataFetchService.getLastFundingRates()).thenReturn(Map.of("SQUEEZEUSDT", -0.0005));
+        com.ba.analyzer.model.OpenInterestData oi1 = new com.ba.analyzer.model.OpenInterestData();
+        oi1.setSumOpenInterest("1000");
+        com.ba.analyzer.model.OpenInterestData oi2 = new com.ba.analyzer.model.OpenInterestData();
+        oi2.setSumOpenInterest("1080");
+        when(dataFetchService.fetchOpenInterestHistoryBatch(anyList(), anyInt()))
+                .thenReturn(Map.of("SQUEEZEUSDT", List.of(oi1, oi2)));
+        assertEquals(0, analyzer.analyze(List.of("SQUEEZEUSDT")).getMatchedCount());
+
+        // 3) 正费率 (+0.06%) + 首阴当天 OI 大降 (-10%, 多头主力平仓出逃) -> 正常命中且标记 [多头平仓]
+        when(dataFetchService.getLastFundingRates()).thenReturn(Map.of("SQUEEZEUSDT", 0.0006));
+        oi2.setSumOpenInterest("900");
+        AnalysisReport ok = analyzer.analyze(List.of("SQUEEZEUSDT"));
+        assertEquals(1, ok.getMatchedCount());
+        assertTrue(ok.getCoins().get(0).getDetail().contains("[多头平仓]"), ok.getCoins().get(0).getDetail());
     }
 }

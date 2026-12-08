@@ -101,9 +101,11 @@ public class FourHourRiseAlertService {
     private final Map<Integer, ReentrantLock> locks = new ConcurrentHashMap<>();
     private final Map<Integer, Long> scanCounts = new ConcurrentHashMap<>();
 
-    private volatile long lastEmailedWindowEnd = 0L;
-    private volatile long lastMailSentAt = 0L;
-    private volatile String lastMailMessage = "";
+    private record MailState(long lastEmailedWindowEnd, long lastMailSentAt, String lastMailMessage) {
+    }
+
+    private final Object mailLock = new Object();
+    private volatile MailState mailState = new MailState(0L, 0L, "");
 
     @Autowired
     public FourHourRiseAlertService(
@@ -165,7 +167,7 @@ public class FourHourRiseAlertService {
                 ScanResult again = slots.get(n);
                 if (again != null) return withCurrentMailStatus(again);
             }
-            return scan(n);
+            return doScan(n);
         } finally {
             lock.unlock();
         }
@@ -179,6 +181,16 @@ public class FourHourRiseAlertService {
 
     public ScanResult scan(int periods) {
         int n = clampPeriods(periods);
+        ReentrantLock lock = locks.computeIfAbsent(n, k -> new ReentrantLock());
+        lock.lock();
+        try {
+            return doScan(n);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private ScanResult doScan(int n) {
         long startedAt = clock.getAsLong();
         List<String> symbols = symbolService.getSymbolNames();
         if (symbols == null || symbols.isEmpty()) {
@@ -232,11 +244,6 @@ public class FourHourRiseAlertService {
 
             long windowStart = first.getOpenTime();
             long windowEnd = last.getCloseTime();
-            if (windowEnd > maxWindowEnd) {
-                maxWindowEnd = windowEnd;
-                maxWindowStart = windowStart;
-            }
-
             double price = last.getClosePrice();
             double windowChange = safeChange(first.getOpenPrice(), price);
             double prevBarChange = safeChange(prev.getOpenPrice(), prev.getClosePrice());
@@ -249,6 +256,17 @@ public class FourHourRiseAlertService {
             double quoteVolume24h = 0;
             for (int i = qvFrom; i < closed.size(); i++) {
                 quoteVolume24h += closed.get(i).getQuoteVolume();
+            }
+
+            double minQv = appProperties.getFourHourAlert().getMinQuoteVolume24h();
+            double minWinChgPct = appProperties.getFourHourAlert().getMinWindowChangePercent();
+            if (minQv > 0 && quoteVolume24h < minQv) continue;
+            double effectiveChange = first.getOpenPrice() > 0 ? windowChange : lastBarChange;
+            if (minWinChgPct > 0 && effectiveChange * 100 < minWinChgPct) continue;
+
+            if (windowEnd > maxWindowEnd) {
+                maxWindowEnd = windowEnd;
+                maxWindowStart = windowStart;
             }
 
             matches.add(new Match(
@@ -301,25 +319,27 @@ public class FourHourRiseAlertService {
         if (!mailEnabled || result.matchedCount() == 0 || result.windowEnd() <= 0) {
             return withCurrentMailStatus(result);
         }
-        if (result.windowEnd() <= lastEmailedWindowEnd) {
-            log.info("four-hour-rise alert email already sent for windowEnd={}, skipping duplicate",
-                    formatTime(result.windowEnd()));
+        synchronized (mailLock) {
+            MailState curState = mailState;
+            if (result.windowEnd() <= curState.lastEmailedWindowEnd()) {
+                log.info("four-hour-rise alert email already sent for windowEnd={}, skipping duplicate",
+                        formatTime(result.windowEnd()));
+                return withCurrentMailStatus(result);
+            }
+
+            EmailNotificationService.SendOutcome outcome =
+                    emailService.sendFourHourRiseEmail(buildEmailSubject(result), buildEmailHtml(result));
+            if (outcome.success()) {
+                long sentAt = clock.getAsLong();
+                String msg = String.format("已发送 (%s, %d个合约)",
+                        formatTime(sentAt), result.matchedCount());
+                mailState = new MailState(result.windowEnd(), sentAt, msg);
+            } else {
+                mailState = new MailState(curState.lastEmailedWindowEnd(), curState.lastMailSentAt(), outcome.message());
+            }
+            slots.computeIfPresent(periods, (k, cur) -> withCurrentMailStatus(cur));
             return withCurrentMailStatus(result);
         }
-
-        EmailNotificationService.SendOutcome outcome =
-                emailService.sendFourHourRiseEmail(buildEmailSubject(result), buildEmailHtml(result));
-        if (outcome.success()) {
-            lastEmailedWindowEnd = result.windowEnd();
-            lastMailSentAt = clock.getAsLong();
-            lastMailMessage = String.format("已发送 (%s, %d个合约)",
-                    formatTime(lastMailSentAt), result.matchedCount());
-        } else {
-            lastMailMessage = outcome.message();
-        }
-        ScanResult updated = withCurrentMailStatus(result);
-        slots.put(periods, updated);
-        return updated;
     }
 
     /**
@@ -328,34 +348,38 @@ public class FourHourRiseAlertService {
     public EmailNotificationService.SendOutcome sendManualAlertEmail(int periods) {
         int n = clampPeriods(periods);
         ScanResult result = getLatest(n, false);
-        if (!emailService.isConfigured()) {
-            String reason = emailService.missingConfigReason();
-            lastMailMessage = reason;
-            return new EmailNotificationService.SendOutcome(false, reason);
-        }
-        EmailNotificationService.SendOutcome outcome =
-                emailService.sendFourHourRiseEmail(buildEmailSubject(result), buildEmailHtml(result));
-        if (outcome.success()) {
-            lastMailSentAt = clock.getAsLong();
-            if (result.windowEnd() > lastEmailedWindowEnd) {
-                lastEmailedWindowEnd = result.windowEnd();
+        synchronized (mailLock) {
+            MailState curState = mailState;
+            if (!emailService.isConfigured()) {
+                String reason = emailService.missingConfigReason();
+                mailState = new MailState(curState.lastEmailedWindowEnd(), curState.lastMailSentAt(), reason);
+                slots.computeIfPresent(n, (k, cur) -> withCurrentMailStatus(cur));
+                return new EmailNotificationService.SendOutcome(false, reason);
             }
-            lastMailMessage = String.format("手动已发送 (%s, %d个合约)",
-                    formatTime(lastMailSentAt), result.matchedCount());
-        } else {
-            lastMailMessage = outcome.message();
+            EmailNotificationService.SendOutcome outcome =
+                    emailService.sendFourHourRiseEmail(buildEmailSubject(result), buildEmailHtml(result));
+            if (outcome.success()) {
+                long sentAt = clock.getAsLong();
+                long newWindowEnd = Math.max(curState.lastEmailedWindowEnd(), result.windowEnd());
+                String msg = String.format("手动已发送 (%s, %d个合约)",
+                        formatTime(sentAt), result.matchedCount());
+                mailState = new MailState(newWindowEnd, sentAt, msg);
+            } else {
+                mailState = new MailState(curState.lastEmailedWindowEnd(), curState.lastMailSentAt(), outcome.message());
+            }
+            slots.computeIfPresent(n, (k, cur) -> withCurrentMailStatus(cur));
+            return outcome;
         }
-        slots.put(n, withCurrentMailStatus(result));
-        return outcome;
     }
 
     public MailStatus currentMailStatus() {
         var mailCfg = appProperties.getFourHourAlert().getMail();
         boolean enabled = mailCfg != null && mailCfg.isEnabled();
         boolean configured = emailService.isConfigured();
+        MailState state = mailState;
         String text;
-        if (!lastMailMessage.isEmpty()) {
-            text = lastMailMessage;
+        if (!state.lastMailMessage().isEmpty()) {
+            text = state.lastMailMessage();
         } else if (!configured) {
             text = "邮件未配置 (" + emailService.missingConfigReason() + ")";
         } else if (!enabled) {
@@ -363,7 +387,7 @@ public class FourHourRiseAlertService {
         } else {
             text = "定时发信已开启 · 等待触发";
         }
-        return new MailStatus(enabled, configured, lastMailSentAt, lastEmailedWindowEnd, text);
+        return new MailStatus(enabled, configured, state.lastMailSentAt(), state.lastEmailedWindowEnd(), text);
     }
 
     private ScanResult withCurrentMailStatus(ScanResult r) {

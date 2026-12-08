@@ -66,6 +66,7 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
         s.put("stopLossPct", Analyzer.param("double", "止损点位%", c.getStopLossPct()));
         s.put("volumeConfirmRatio", Analyzer.param("double", "反转日量比阈值(1.0=不过滤)", c.getVolumeConfirmRatio()));
         s.put("qualityMinScore", Analyzer.param("int", "反转质量分最低分(0-100, 0=不过滤)", c.getQualityMinScore()));
+        s.put("minLiquidityUsdt", Analyzer.param("double", "日均成交额下限(USDT, 0=不过滤)", c.getMinLiquidityUsdt()));
         return s;
     }
 
@@ -89,7 +90,8 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
                 "takeProfitPct", cfg.getTakeProfitPct(),
                 "stopLossPct", cfg.getStopLossPct(),
                 "volumeConfirmRatio", cfg.getVolumeConfirmRatio(),
-                "qualityMinScore", cfg.getQualityMinScore());
+                "qualityMinScore", cfg.getQualityMinScore(),
+                "minLiquidityUsdt", cfg.getMinLiquidityUsdt());
     }
 
     @Override
@@ -104,7 +106,8 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
                 "takeProfitPct", getDoubleParam(requestParams, "takeProfitPct", cfg.getTakeProfitPct()),
                 "stopLossPct", getDoubleParam(requestParams, "stopLossPct", cfg.getStopLossPct()),
                 "volumeConfirmRatio", getDoubleParam(requestParams, "volumeConfirmRatio", cfg.getVolumeConfirmRatio()),
-                "qualityMinScore", getIntParam(requestParams, "qualityMinScore", cfg.getQualityMinScore()));
+                "qualityMinScore", getIntParam(requestParams, "qualityMinScore", cfg.getQualityMinScore()),
+                "minLiquidityUsdt", getDoubleParam(requestParams, "minLiquidityUsdt", cfg.getMinLiquidityUsdt()));
     }
 
     @Override
@@ -125,6 +128,20 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
     }
 
     @Override
+    protected AnalysisReport buildReport(int totalAnalyzed,
+                                         List<AnalysisReport.CoinAnalysis> matched,
+                                         Map<String, Object> params) {
+        AnalysisReport report = super.buildReport(totalAnalyzed, matched, params);
+        // 大盘单边破位后次日普反时可能集中触发数十个均值回归信号，全市场高度同源，提示严控总敞口
+        if (matched.size() >= 30) {
+            report.setDescription(String.format(
+                    "[系统性普跌预警: 同日集中命中%d币, 相关性极高请严控总仓位] %s",
+                    matched.size(), report.getDescription()));
+        }
+        return report;
+    }
+
+    @Override
     protected List<AnalysisReport.CoinAnalysis> doAnalyze(
             Map<String, List<KlineData>> klineMap, Map<String, Object> params) {
         int declineMinDays = (int) params.get("declineMinDays");
@@ -136,6 +153,7 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
         double stopLossPct = (double) params.get("stopLossPct");
         double volumeConfirmRatio = (double) params.get("volumeConfirmRatio");
         int qualityMinScore = (int) params.get("qualityMinScore");
+        double minLiquidityUsdt = getDoubleParam(params, "minLiquidityUsdt", 0.0);
 
         int minNeeded = declineMinDays + 2; // decline days + reversal + entry
         List<AnalysisReport.CoinAnalysis> matched = new ArrayList<>();
@@ -185,8 +203,11 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
                 // Check decline is at least declineMinDays (already verified by loop range)
                 int actualDeclineDays = declineEndIdx - declineStartIdx + 1;
                 // Also extend: there might be more down days before declineStartIdx
+                // Day (extStart - 1) is a down day iff close[extStart - 1] < close[extStart - 2]
                 int extStart = declineStartIdx;
-                while (extStart > 0 && complete.get(extStart - 1).getClosePrice() < complete.get(extStart).getClosePrice()) {
+                while (extStart >= 2
+                        && complete.get(extStart - 2).getClosePrice() > 0
+                        && complete.get(extStart - 1).getClosePrice() < complete.get(extStart - 2).getClosePrice()) {
                     extStart--;
                     actualDeclineDays++;
                 }
@@ -196,6 +217,7 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
                 refIdx = extStart - 1;
                 if (refIdx < 0) continue;
                 refPrice = complete.get(refIdx).getClosePrice();
+                if (refPrice <= 0) continue;
 
                 double declineEndPrice = complete.get(declineEndIdx).getClosePrice();
                 double declinePct = Math.abs((declineEndPrice - refPrice) / refPrice * 100);
@@ -215,6 +237,10 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
                     declineVolCount++;
                 }
                 double avgDeclineVol = declineVolCount > 0 ? declineVolSum / declineVolCount : 0;
+                if (minLiquidityUsdt > 0) {
+                    double avgWindowVol = (declineVolSum + reversalDay.getQuoteVolume()) / (declineVolCount + 1);
+                    if (avgWindowVol < minLiquidityUsdt) continue;
+                }
                 double revVolRatio = avgDeclineVol > 0 ? reversalDay.getQuoteVolume() / avgDeclineVol : 0;
                 if (volumeConfirmRatio > 1.0 && revVolRatio < volumeConfirmRatio) continue;
 

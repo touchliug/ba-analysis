@@ -200,6 +200,8 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
 
             double legRet = 0;
             double legVolMult = 0;
+            double legOrigin = 0;
+            int legStartIdx = 0;
             double peak5Vol = 0;
             double swingHigh = 0;
             int swingHighIdx = 0;
@@ -220,11 +222,21 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
                     if (r5 > legRet) {
                         legRet = r5;
                         legVolMult = avgVol60 > 0 ? avg5Vol / avgVol60 : 0;
+                        double baseOpen = window.get(i - 4).getOpenPrice();
+                        legOrigin = baseOpen > 0 ? Math.min(baseClose, baseOpen) : baseClose;
+                        legStartIdx = i - 4;
                     }
                 }
             }
 
             double drawdown = swingHigh > 0 ? (swingHigh - currentPrice) / swingHigh * 100 : 0;
+            // 防"圣诞树归零币": 最高点不得早于主升浪起点, 且现价必须守住前波主升起涨点上方(波段涨幅回吐不超过 85%)
+            boolean holdsWaveOrigin = legOrigin > 0
+                    && swingHigh > legOrigin
+                    && swingHighIdx >= legStartIdx
+                    && currentPrice > legOrigin
+                    && (swingHigh - currentPrice) / (swingHigh - legOrigin) <= 0.85;
+
             double dry5Vol = 0;
             double maxClose5 = 0;
             for (int i = e - 4; i <= e; i++) {
@@ -234,12 +246,18 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
             dry5Vol /= 5.0;
             double dryRatio = peak5Vol > 0 ? dry5Vol / peak5Vol : 1.0;
 
+            double maxClose10 = maxClose5;
+            for (int i = Math.max(0, e - 9); i <= e; i++) {
+                maxClose10 = Math.max(maxClose10, window.get(i).getClosePrice());
+            }
+
             boolean prevBull = window.get(e - 1).getClosePrice() > window.get(e - 1).getOpenPrice();
             boolean todayBull = currentPrice > openPrice;
 
             int t1Score = 0;
             if (legRet >= minWaveRisePercent
                     && legVolMult >= 2.5
+                    && holdsWaveOrigin
                     && drawdown >= waveDrawdownMin
                     && drawdown <= waveDrawdownMax
                     && (e - swingHighIdx) >= 5
@@ -329,7 +347,7 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
                 detail = String.format(
                         "蓄力%d %s | %d日%.0f%%分位 10日横盘%+.1f%% %s 今日%+.1f%% | 盯盘点火: 放量站上%.4f 且 日额>%s",
                         totalScore, t2Tag, lookbackDays, closePercentile, chg10d, evidence,
-                        todayChg, maxClose5, formatUsdt(triggerVolUsdt));
+                        todayChg, maxClose10, formatUsdt(triggerVolUsdt));
             }
 
             matched.add(AnalysisReport.CoinAnalysis.builder()

@@ -48,13 +48,13 @@ class LongShortRatioAnalyzerTest {
 
     /** TOP_POSITION rising 1.0->1.2 (+20%), GLOBAL_ACCOUNT falling 2.0->1.6, TAKER 1.5 -> strong signal. */
     private void stubSmartMoney(String symbol) {
-        when(dataFetchService.getLongShortRatioBatch(anyList(), eq("TOP_POSITION"), eq("1h"), anyInt()))
+        lenient().when(dataFetchService.getLongShortRatioBatch(anyList(), eq("TOP_POSITION"), eq("1h"), anyInt()))
                 .thenReturn(Map.of(symbol, series(1.0, 1.05, 1.1, 1.15, 1.18, 1.2,
                         1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2)));
-        when(dataFetchService.getLongShortRatioBatch(anyList(), eq("GLOBAL_ACCOUNT"), eq("1h"), anyInt()))
+        lenient().when(dataFetchService.getLongShortRatioBatch(anyList(), eq("GLOBAL_ACCOUNT"), eq("1h"), anyInt()))
                 .thenReturn(Map.of(symbol, series(2.0, 1.95, 1.9, 1.85, 1.8, 1.75,
                         1.72, 1.7, 1.68, 1.66, 1.64, 1.62, 1.6)));
-        when(dataFetchService.getLongShortRatioBatch(anyList(), eq("TAKER"), eq("1h"), anyInt()))
+        lenient().when(dataFetchService.getLongShortRatioBatch(anyList(), eq("TAKER"), eq("1h"), anyInt()))
                 .thenReturn(Map.of(symbol, series(1.5)));
     }
 
@@ -65,7 +65,8 @@ class LongShortRatioAnalyzerTest {
         assertEquals("多空比异动", report.getAnalysisType());
         assertEquals(1, report.getMatchedCount());
         AnalysisReport.CoinAnalysis coin = report.getCoins().get(0);
-        assertEquals(83, coin.getScore(), "smart-money sample scores deterministically");
+        // topPosition(+20% -> 40) + taker(1.5, span=0.5 -> 35) + divergence(+40% -> 25) = 100
+        assertEquals(100, coin.getScore(), "smart-money sample scores deterministically");
         assertEquals("long", coin.getSide());
     }
 
@@ -122,6 +123,9 @@ class LongShortRatioAnalyzerTest {
     @Test
     void analyze_populatesCurrentPriceAndSupportsRequestParamOverrides() {
         stubSmartMoney("BTCUSDT");
+        // Override TAKER to 1.25 -> takerHit = (1.25 - 1.0) / 0.5 = 0.5 -> 18 pts -> total 40 + 18 + 25 = 83
+        when(dataFetchService.getLongShortRatioBatch(anyList(), eq("TAKER"), eq("1h"), anyInt()))
+                .thenReturn(Map.of("BTCUSDT", series(1.20, 1.25, 1.30)));
         com.ba.analyzer.model.KlineData k = new com.ba.analyzer.model.KlineData();
         k.setClose("91234.5");
         when(dataFetchService.fetchKlines(anyList(), eq("1h"), anyInt()))
@@ -135,7 +139,20 @@ class LongShortRatioAnalyzerTest {
         // Override minScore to 80 via request params -> score 83 passes and has currentPrice
         AnalysisReport matched = analyzer.analyze(List.of("BTCUSDT"), Map.of("minScore", 80));
         assertEquals(1, matched.getMatchedCount());
+        assertEquals(83, matched.getCoins().get(0).getScore());
         assertEquals(91234.5, matched.getCoins().get(0).getCurrentPrice(), 0.01);
         assertFalse(analyzer.getParamSpec().containsKey("_note"), "paramSpec should no longer have unsupported _note");
+    }
+
+    @Test
+    void analyze_skipsStaleLsrSeries() {
+        stubSmartMoney("STALEUSDT");
+        List<LongShortRatioData> staleTaker = series(1.5, 1.6, 1.7);
+        staleTaker.get(staleTaker.size() - 1).setTimestamp(System.currentTimeMillis() - 10 * 3_600_000L);
+        when(dataFetchService.getLongShortRatioBatch(anyList(), eq("TAKER"), eq("1h"), anyInt()))
+                .thenReturn(Map.of("STALEUSDT", staleTaker));
+
+        assertEquals(0, analyzer.analyze(List.of("STALEUSDT")).getMatchedCount(),
+                "停更超过 6 小时的旧多空比记录不应触发异动");
     }
 }

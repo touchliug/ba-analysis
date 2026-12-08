@@ -72,14 +72,21 @@ public class AnalysisScheduler {
         log.info("=== Scheduled: Running {} analysis ({} analyzers) ===", batchName, enabled.size());
         List<String> symbols = getSymbols();
         for (Analyzer analyzer : enabled) {
+            String name = analyzer.getName();
+            if (!runningAnalyzers.add(name)) {
+                log.info("Analyzer {} is already running, skipping scheduled batch run", name);
+                continue;
+            }
             try {
-                log.info("Running analyzer: {}", analyzer.getName());
+                log.info("Running analyzer: {}", name);
                 AnalysisReport report = analyzer.analyze(symbols);
                 reportWriter.writeReport(report);
                 latestReports.put(report.getAnalysisType(), report);
-                log.info("Analyzer {} completed: {} matched", analyzer.getName(), report.getMatchedCount());
+                log.info("Analyzer {} completed: {} matched", name, report.getMatchedCount());
             } catch (Exception e) {
-                log.error("Analyzer {} failed", analyzer.getName(), e);
+                log.error("Analyzer {} failed", name, e);
+            } finally {
+                runningAnalyzers.remove(name);
             }
         }
     }
@@ -88,22 +95,42 @@ public class AnalysisScheduler {
         return runningAnalyzers.contains(name);
     }
 
-    public void runAsync(String name, Analyzer analyzer) {
-        asyncExecutor.submit(() -> {
-            runningAnalyzers.add(name);
-            try {
-                log.info("Async run started: {}", name);
-                List<String> symbols = getSymbols();
-                AnalysisReport report = analyzer.analyze(symbols);
-                reportWriter.writeReport(report);
-                latestReports.put(report.getAnalysisType(), report);
-                log.info("Async run completed: {}, matched: {}", name, report.getMatchedCount());
-            } catch (Exception e) {
-                log.error("Async run failed: {}", name, e);
-            } finally {
+    /**
+     * 提交前原子抢占运行标记，防止并发请求穿透 {@link #isRunning(String)} 重复提交同一分析器。
+     *
+     * @return true 表示成功提交异步任务；false 表示同名分析器已在运行中
+     */
+    public boolean tryRunAsync(String name, Analyzer analyzer) {
+        if (!runningAnalyzers.add(name)) {
+            return false;
+        }
+        boolean submitted = false;
+        try {
+            asyncExecutor.submit(() -> {
+                try {
+                    log.info("Async run started: {}", name);
+                    List<String> symbols = getSymbols();
+                    AnalysisReport report = analyzer.analyze(symbols);
+                    reportWriter.writeReport(report);
+                    latestReports.put(report.getAnalysisType(), report);
+                    log.info("Async run completed: {}, matched: {}", name, report.getMatchedCount());
+                } catch (Exception e) {
+                    log.error("Async run failed: {}", name, e);
+                } finally {
+                    runningAnalyzers.remove(name);
+                }
+            });
+            submitted = true;
+            return true;
+        } finally {
+            if (!submitted) {
                 runningAnalyzers.remove(name);
             }
-        });
+        }
+    }
+
+    public void runAsync(String name, Analyzer analyzer) {
+        tryRunAsync(name, analyzer);
     }
 
     public Map<String, AnalysisReport> getLatestReports() {

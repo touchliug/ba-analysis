@@ -310,6 +310,11 @@ public class SetupScanService {
         double change = trig.getClosePrice() / trig.getOpenPrice() - 1;
         if (change < cfg.getMinChangePercent() / 100) return null;
 
+        // 过滤冲高回落诱多长上影：要求收盘落在当根振幅上半区
+        double trigRange = trig.getHighPrice() - trig.getLowPrice();
+        double closePos = trigRange > 0 ? (trig.getClosePrice() - trig.getLowPrice()) / trigRange : 1.0;
+        if (cfg.getMinClosePosition() > 0 && closePos < cfg.getMinClosePosition()) return null;
+
         double avg = avgQuoteVolume(h, last - cfg.getAvgBars(), last);
         if (avg <= 0) return null;
         double mult = trig.getQuoteVolume() / avg;
@@ -329,14 +334,18 @@ public class SetupScanService {
         if (hi <= 0 || lo <= 0 || lo >= hi) return null;
 
         double stop = trig.getLowPrice();
-        double target = hi + (hi - lo);
+        double boxHeight = hi - lo;
+        double barMove = Math.max(close - trig.getOpenPrice(), 0);
+        // 窄箱体猛烈突破时 close 可能已超过 hi + boxHeight，按突破位与现价较高者向上投射目标价，避免好票盈亏比算成 0
+        double target = Math.max(hi + boxHeight, close + Math.max(boxHeight, barMove * 0.5));
         double rr = riskReward(close, stop, target);
 
+        String chaseWarn = change >= 0.25 ? " · 追高谨慎" : "";
         String note = String.format(Locale.ROOT,
-                "1h %+.1f%% · 量 %.0fx · %s %.4f",
+                "1h %+.1f%% · 量 %.0fx · %s %.4f%s",
                 change * 100, mult,
                 close > hi ? "破 " + cfg.getBreakoutDays() + " 日高" : "20 日高",
-                hi);
+                hi, chaseWarn);
         return new SetupMatch(c.symbol(), close, change, 0, mult, 0, hi, stop, target, rr,
                 0, 0, 0, c.funding(), c.quoteVolume24h(), trig.getCloseTime(), 1, note);
     }
@@ -369,10 +378,24 @@ public class SetupScanService {
 
         List<KlineData> d = c.d1();
         if (d.size() < cfg.getPriorGainDays() + 1) return null;
-        double base = d.get(d.size() - 1 - cfg.getPriorGainDays()).getClosePrice();
+        int baseIdx = d.size() - 1 - cfg.getPriorGainDays();
+        double base = d.get(baseIdx).getClosePrice();
         if (base <= 0) return null;
         double priorGain = trig.getClosePrice() / base - 1;
         if (priorGain < cfg.getMinPriorGainPercent() / 100) return null;
+
+        // 校验旗形确实挂在波段高位，排除暴跌腰斩后在半山腰横盘的下跌中继
+        double peakHigh = flagHigh;
+        for (int i = baseIdx; i < d.size(); i++) {
+            peakHigh = Math.max(peakHigh, d.get(i).getHighPrice());
+        }
+        for (int i = 0; i < last; i++) {
+            peakHigh = Math.max(peakHigh, h.get(i).getHighPrice());
+        }
+        if (cfg.getMaxPullbackFromPeakPercent() > 0 && peakHigh > 0) {
+            double pullbackFromPeak = (peakHigh - flagLow) / peakHigh;
+            if (pullbackFromPeak > cfg.getMaxPullbackFromPeakPercent() / 100.0) return null;
+        }
 
         double stop = flagLow;
         double target = flagHigh + (flagHigh - flagLow) * cfg.getTargetFlagHeights();
@@ -410,22 +433,34 @@ public class SetupScanService {
 
         KlineData spike = h.get(spikeIdx);
         double spikeLow = spike.getLowPrice();
-        double spikeHigh = spike.getHighPrice();
         double preSpikeClose = h.get(spikeIdx - 1).getClosePrice();
-        if (spikeLow <= 0 || spikeHigh <= spikeLow || preSpikeClose <= 0) return null;
+        if (spikeLow <= 0 || preSpikeClose <= 0) return null;
 
-        // 2) 回踩深度 38.2%~78.6%，且不破启动前收盘
-        double pullbackLow = Double.POSITIVE_INFINITY;
+        // 取脉冲起点至确认根之前的完整主升波段最高点（兼容连续多根 1h 拉升后的见顶回踩）
+        double waveHigh = spike.getHighPrice();
+        int peakIdx = spikeIdx;
+        for (int i = spikeIdx; i < last; i++) {
+            if (h.get(i).getHighPrice() > waveHigh) {
+                waveHigh = h.get(i).getHighPrice();
+                peakIdx = i;
+            }
+        }
+        if (waveHigh <= spikeLow || peakIdx >= last - 1) return null;
+
+        // 2) 回踩深度 38.2%~78.6%（按波段最高点之后测算），且脉冲后全程不破启动前收盘
         for (int i = spikeIdx + 1; i <= last; i++) {
+            if (h.get(i).getLowPrice() < preSpikeClose * 0.99) return null;
+        }
+        double pullbackLow = Double.POSITIVE_INFINITY;
+        for (int i = peakIdx + 1; i <= last; i++) {
             pullbackLow = Math.min(pullbackLow, h.get(i).getLowPrice());
         }
         if (!Double.isFinite(pullbackLow)) return null;
-        double retrace = (spikeHigh - pullbackLow) / (spikeHigh - spikeLow);
+        double retrace = (waveHigh - pullbackLow) / (waveHigh - spikeLow);
         if (retrace < cfg.getMinRetrace() || retrace > cfg.getMaxRetrace()) return null;
-        if (pullbackLow < preSpikeClose * 0.99) return null;
 
-        // 3) 回踩段缩量（触发根之前）
-        double pullbackAvg = avgQuoteVolume(h, spikeIdx + 1, last);
+        // 3) 回踩段缩量（波段见顶后至触发根之前）
+        double pullbackAvg = avgQuoteVolume(h, peakIdx + 1, last);
         if (pullbackAvg > 0 && pullbackAvg > spike.getQuoteVolume() * cfg.getMaxPullbackVolumeRatio()) {
             return null;
         }
@@ -435,23 +470,25 @@ public class SetupScanService {
         if (trig.getClosePrice() <= trig.getOpenPrice()) return null;
         if (trig.getClosePrice() <= h.get(last - 1).getHighPrice()) return null;
         // 用「回踩段」而不是「最近 6 根」做基准：脉冲根的量会把基准拉高，导致真正确认时反而量比不足
-        double prevAvg = avgQuoteVolume(h, Math.max(spikeIdx + 1, last - 6), last);
+        double prevAvg = avgQuoteVolume(h, Math.max(peakIdx + 1, last - 6), last);
         if (prevAvg > 0 && trig.getQuoteVolume() < prevAvg * cfg.getMinConfirmVolumeRatio()) return null;
 
         double stop = pullbackLow;
-        double target = spikeHigh;
+        double target = trig.getClosePrice() < waveHigh
+                ? waveHigh
+                : trig.getClosePrice() + (waveHigh - pullbackLow);
         double rr = riskReward(trig.getClosePrice(), stop, target);
 
         String note = String.format(Locale.ROOT,
                 "脉冲 %+.0f%% · 回踩 %.1f%% · 确认 %+.1f%% · 缩量 %.0f%%",
-                (spike.getClosePrice() / spike.getOpenPrice() - 1) * 100,
+                (waveHigh / preSpikeClose - 1) * 100,
                 retrace * 100,
                 (trig.getClosePrice() / trig.getOpenPrice() - 1) * 100,
                 spike.getQuoteVolume() > 0 ? pullbackAvg / spike.getQuoteVolume() * 100 : 0);
         return new SetupMatch(c.symbol(), trig.getClosePrice(),
                 trig.getClosePrice() / trig.getOpenPrice() - 1,
                 0, trig.getQuoteVolume() / Math.max(prevAvg, 1e-9), retrace,
-                spikeHigh, stop, target, rr,
+                waveHigh, stop, target, rr,
                 0, 0, 0, c.funding(), c.quoteVolume24h(), trig.getCloseTime(), last - spikeIdx, note);
     }
 
@@ -478,7 +515,24 @@ public class SetupScanService {
         double oiChg = oiChange24h(c.oi(), OI_TOLERANCE_MS);
         if (oiChg * 100 < cfg.getMinOiChange24hPercent()) return null;
 
-        KlineData lastBar = c.h1().get(c.h1().size() - 1);
+        List<KlineData> h = c.h1();
+        KlineData lastBar = h.get(h.size() - 1);
+        double close = lastBar.getClosePrice();
+        if (close <= 0) return null;
+        // 过滤单边阴跌通道（做市商被动网格接多也会推高大户持仓比，必须确认价格未处于持续破位下跌中）
+        if (cfg.getMaxPriceDrop24hPercent() > 0 && h.size() >= 25) {
+            double base24 = h.get(h.size() - 25).getClosePrice();
+            if (base24 > 0 && (close / base24 - 1) * 100 < -cfg.getMaxPriceDrop24hPercent()) {
+                return null;
+            }
+        }
+        if (cfg.getMaxPriceDrop6hPercent() > 0 && h.size() >= 7) {
+            double base6 = h.get(h.size() - 7).getClosePrice();
+            if (base6 > 0 && (close / base6 - 1) * 100 < -cfg.getMaxPriceDrop6hPercent()) {
+                return null;
+            }
+        }
+
         double longAccountPct = retailRatio / (1 + retailRatio) * 100;
 
         String note = String.format(Locale.ROOT,

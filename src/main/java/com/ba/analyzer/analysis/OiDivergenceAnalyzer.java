@@ -59,7 +59,8 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
                 "minOiUpDays", c.getMinOiUpDays(),
                 "minPriceChangePercent", c.getMinPriceChangePercent(),
                 "maxPriceChangePercent", c.getMaxPriceChangePercent(),
-                "maxSingleDayOiShare", c.getMaxSingleDayOiShare());
+                "maxSingleDayOiShare", c.getMaxSingleDayOiShare(),
+                "minLiquidityUsdt", c.getMinLiquidityUsdt());
     }
 
     @Override
@@ -70,7 +71,8 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
                 "minOiUpDays", getIntParam(requestParams, "minOiUpDays", c.getMinOiUpDays()),
                 "minPriceChangePercent", getDoubleParam(requestParams, "minPriceChangePercent", c.getMinPriceChangePercent()),
                 "maxPriceChangePercent", getDoubleParam(requestParams, "maxPriceChangePercent", c.getMaxPriceChangePercent()),
-                "maxSingleDayOiShare", getDoubleParam(requestParams, "maxSingleDayOiShare", c.getMaxSingleDayOiShare()));
+                "maxSingleDayOiShare", getDoubleParam(requestParams, "maxSingleDayOiShare", c.getMaxSingleDayOiShare()),
+                "minLiquidityUsdt", getDoubleParam(requestParams, "minLiquidityUsdt", c.getMinLiquidityUsdt()));
     }
 
     @Override
@@ -83,6 +85,7 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
         s.put("minPriceChangePercent", Analyzer.param("double", "价格变化下限%(收盘对收盘)", c.getMinPriceChangePercent()));
         s.put("maxPriceChangePercent", Analyzer.param("double", "价格变化上限%", c.getMaxPriceChangePercent()));
         s.put("maxSingleDayOiShare", Analyzer.param("double", "单日增仓占比上限(0-1, 0关闭)", c.getMaxSingleDayOiShare()));
+        s.put("minLiquidityUsdt", Analyzer.param("double", "日均成交额下限(USDT, 0关闭)", c.getMinLiquidityUsdt()));
         return s;
     }
 
@@ -112,6 +115,7 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
         int minOiUpDays = (int) params.get("minOiUpDays");
         double minPriceChange = (double) params.get("minPriceChangePercent");
         double maxPriceChange = (double) params.get("maxPriceChangePercent");
+        double minLiquidityUsdt = getDoubleParam(params, "minLiquidityUsdt", 0.0);
 
         List<String> symbols = new ArrayList<>(klineMap.keySet());
         Map<String, List<OpenInterestData>> oiMap = dataFetchService.fetchOpenInterestHistoryBatch(symbols, days + 1);
@@ -122,6 +126,12 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
             String symbol = entry.getKey();
             List<KlineData> klines = entry.getValue();
             if (klines.size() < days + 1) continue;
+
+            if (minLiquidityUsdt > 0) {
+                double avgVol = klines.subList(klines.size() - days, klines.size()).stream()
+                        .mapToDouble(KlineData::getQuoteVolume).average().orElse(0);
+                if (avgVol < minLiquidityUsdt) continue;
+            }
             KlineData last = klines.get(klines.size() - 1);
             double basePrice = klines.get(klines.size() - 1 - days).getClosePrice();
             if (basePrice <= 0) continue;
@@ -152,26 +162,65 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
             double maxDayShare = maxSingleDayIncreaseShare(oi);
             if (maxSingleDayShare > 0 && maxDayShare > maxSingleDayShare) continue;
 
-            boolean bullish = priceChange >= 0;
+            // 结合窗口内 taker_buy_quote 主动买盘占比辨别"缓跌被动/主动吸筹"与"真偏空建仓"
+            double totalQuote = 0;
+            double totalTakerBuy = 0;
+            for (int i = klines.size() - days; i < klines.size(); i++) {
+                KlineData bar = klines.get(i);
+                totalQuote += bar.getQuoteVolume();
+                totalTakerBuy += parseDoubleSafe(bar.getTakerBuyQuoteAssetVolume());
+            }
+            boolean hasTakerFlow = totalQuote > 0 && totalTakerBuy > 0 && totalTakerBuy <= totalQuote;
+            double takerBuyRatio = hasTakerFlow ? totalTakerBuy / totalQuote : 0;
+
+            String side;
+            String sideLabel;
+            if (priceChange >= 0) {
+                side = "long";
+                sideLabel = "偏多";
+            } else if (hasTakerFlow && takerBuyRatio >= 0.52) {
+                // 价格微跌但主动买盘显著占优: 庄家压盘吃货/逆势吸筹
+                side = "long";
+                sideLabel = "偏多·逆势吸筹";
+            } else if (hasTakerFlow && takerBuyRatio >= 0.49 && priceChange >= -3.0) {
+                side = "watch";
+                sideLabel = "分歧观察";
+            } else {
+                side = "short";
+                sideLabel = "偏空";
+            }
+
             Double rate = funding.get(symbol);
             String crowded = "";
             if (rate != null) {
-                if (bullish && rate > CROWDED_FUNDING) crowded = "[多头拥挤]";
-                else if (!bullish && rate < -CROWDED_FUNDING) crowded = "[空头拥挤]";
+                if ("long".equals(side) && rate > CROWDED_FUNDING) crowded = "[多头拥挤]";
+                else if ("short".equals(side) && rate < -CROWDED_FUNDING) crowded = "[空头拥挤]";
             }
+
+            String flowNote = hasTakerFlow ? String.format(" 主动买%.0f%%", takerBuyRatio * 100) : "";
 
             matched.add(AnalysisReport.CoinAnalysis.builder()
                     .symbol(symbol)
                     .currentPrice(last.getClosePrice())
                     .changePercent(oiChange)
-                    .side(bullish ? "long" : "short")
-                    .detail(String.format("[%s]%s %d天持仓%+.1f%%(%d/%d天增,单日最大占%.0f%%) 价格%+.2f%% 费率%s | 截至%s收盘",
-                            bullish ? "偏多" : "偏空", crowded, days, oiChange, upDays, days, maxDayShare * 100, priceChange,
+                    .side(side)
+                    .detail(String.format("[%s]%s %d天持仓%+.1f%%(%d/%d天增,单日最大占%.0f%%) 价格%+.2f%%%s 费率%s | 截至%s收盘",
+                            sideLabel, crowded, days, oiChange, upDays, days, maxDayShare * 100, priceChange,
+                            flowNote,
                             rate == null ? "-" : String.format("%+.4f%%", rate * 100),
                             Instant.ofEpochMilli(last.getOpenTime()).atOffset(ZoneOffset.ofHours(8)).format(DATE_FMT)))
                     .build());
         }
         return matched;
+    }
+
+    private static double parseDoubleSafe(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        try {
+            return Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     /**

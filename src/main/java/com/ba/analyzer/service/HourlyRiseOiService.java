@@ -1,8 +1,10 @@
 package com.ba.analyzer.service;
 
+import com.ba.analyzer.config.AppProperties;
 import com.ba.analyzer.model.KlineData;
 import com.ba.analyzer.model.OpenInterestData;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -65,6 +67,7 @@ public class HourlyRiseOiService {
 
     private final DataFetchService dataFetchService;
     private final SymbolService symbolService;
+    private final AppProperties appProperties;
     private final long lockWaitMs;
     private final java.util.function.LongSupplier clock;
     private final Map<Integer, ScanResult> slots = new ConcurrentHashMap<>();
@@ -73,15 +76,30 @@ public class HourlyRiseOiService {
     private final Map<Integer, Long> scanCounts = new ConcurrentHashMap<>();
 
     @org.springframework.beans.factory.annotation.Autowired
-    public HourlyRiseOiService(DataFetchService dataFetchService, SymbolService symbolService) {
-        this(dataFetchService, symbolService, DEFAULT_LOCK_WAIT_MS, System::currentTimeMillis);
+    public HourlyRiseOiService(DataFetchService dataFetchService,
+                               SymbolService symbolService,
+                               ObjectProvider<AppProperties> appPropertiesProvider) {
+        this(dataFetchService, symbolService,
+                appPropertiesProvider == null ? null : appPropertiesProvider.getIfAvailable(),
+                DEFAULT_LOCK_WAIT_MS, System::currentTimeMillis);
     }
 
-    /** 供测试注入锁等待时长与时钟（生产用上面的两参构造器）。 */
+    public HourlyRiseOiService(DataFetchService dataFetchService, SymbolService symbolService) {
+        this(dataFetchService, symbolService, null, DEFAULT_LOCK_WAIT_MS, System::currentTimeMillis);
+    }
+
+    /** 供测试注入锁等待时长与时钟。 */
     HourlyRiseOiService(DataFetchService dataFetchService, SymbolService symbolService,
                         long lockWaitMs, java.util.function.LongSupplier clock) {
+        this(dataFetchService, symbolService, null, lockWaitMs, clock);
+    }
+
+    HourlyRiseOiService(DataFetchService dataFetchService, SymbolService symbolService,
+                        AppProperties appProperties, long lockWaitMs,
+                        java.util.function.LongSupplier clock) {
         this.dataFetchService = dataFetchService;
         this.symbolService = symbolService;
+        this.appProperties = appProperties;
         this.lockWaitMs = lockWaitMs;
         this.clock = clock;
     }
@@ -121,20 +139,31 @@ public class HourlyRiseOiService {
                 ScanResult again = slots.get(n);
                 if (again != null) return again;
             }
-            return scan(n);
+            return doScan(n);
         } finally {
             lock.unlock();
         }
     }
 
-    /** 立即扫描并写入缓存槽（调度器走这里，不做锁与缓存判断）。 */
+    /** 立即扫描并写入缓存槽（调度器走这里，同样获取该 periods 槽的扫描锁，避免与手动刷新并发打库/竞争写槽）。 */
     public ScanResult scan(int periods) {
         int n = clampPeriods(periods);
+        ReentrantLock lock = locks.computeIfAbsent(n, k -> new ReentrantLock());
+        lock.lock();
+        try {
+            return doScan(n);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private ScanResult doScan(int n) {
         long startedAt = clock.getAsLong();
         List<String> symbols = symbolService.getSymbolNames();
         if (symbols == null || symbols.isEmpty()) {
             ScanResult empty = new ScanResult(startedAt, 0, 0, n, 0, List.of());
             slots.put(n, empty);
+            scanCounts.merge(n, 1L, Long::sum);
             log.warn("hourly-rise-oi scan: no symbols (sync service may not have run yet)");
             return empty;
         }
@@ -201,6 +230,11 @@ public class HourlyRiseOiService {
             for (KlineData k : closed.subList(qvFrom, closed.size())) {
                 quoteVolume24h += k.getQuoteVolume();
             }
+
+            double minQv = appProperties != null ? appProperties.getHourlyScan().getMinQuoteVolume24h() : 0;
+            double minChgPct = appProperties != null ? appProperties.getHourlyScan().getMinPriceChangePercent() : 0;
+            if (minQv > 0 && quoteVolume24h < minQv) continue;
+            if (minChgPct > 0 && priceChange * 100 < minChgPct) continue;
 
             matches.add(new Match(symbol, price, priceChange, endOi / startOi - 1, n,
                     windowStart, windowEnd, oiStart.getTimestamp(), oiEnd.getTimestamp(), quoteVolume24h));

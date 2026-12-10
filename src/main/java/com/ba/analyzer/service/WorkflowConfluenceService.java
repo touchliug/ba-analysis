@@ -1,0 +1,369 @@
+package com.ba.analyzer.service;
+
+import com.ba.analyzer.config.AppProperties;
+import com.ba.analyzer.model.AnalysisReport;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
+
+/**
+ * 跨策略工作流协调与共振引擎（潜伏观察池 → 盘中点火共振 → 分级邮件推送）。
+ *
+ * <p>核心职责:
+ * <ul>
+ *   <li>维护最近 72 小时有效的「潜伏观察池」（底部吸筹、持仓背离偏多、散户空头拥挤）。</li>
+ *   <li>为启动扫描 / 4h连涨 / 1h连涨提供 O(1) 内存共振评估，区分「🔥S级共振」与普通启动。</li>
+ *   <li>出现 🔥S级共振 时即时发送 HTML 邮件告警（单币 12 小时内防重）。</li>
+ *   <li>每日 08:15 日线批次完成后发送「每日早报」汇总邮件（潜伏观察池 + 首阴日见顶风控）。</li>
+ * </ul>
+ */
+@Slf4j
+@Service
+public class WorkflowConfluenceService {
+
+    public static final String SOURCE_ACCUMULATION = "底部吸筹";
+    public static final String SOURCE_OI_LONG = "持仓背离";
+    public static final String SOURCE_RETAIL_SHORT = "空头拥挤";
+
+    private static final long DAILY_WATCHLIST_TTL_MS = 72L * 3_600_000L;
+    private static final long RETAIL_WATCHLIST_TTL_MS = 4L * 3_600_000L;
+    private static final long ALERT_COOLDOWN_MS = 12L * 3_600_000L;
+
+    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
+    private static final DateTimeFormatter TIME_FMT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(SHANGHAI);
+    private static final DateTimeFormatter DATE_FMT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(SHANGHAI);
+
+    private record Entry(long updatedAt, String detail) {
+    }
+
+    public record AlertItem(String symbol, String triggerType, String confluenceTag,
+                            double price, double changePercent, double riskReward, String note) {
+    }
+
+    private final EmailNotificationService emailService;
+    private final AppProperties appProperties;
+    private final LongSupplier clock;
+
+    private final Map<String, Entry> accumulationPool = new ConcurrentHashMap<>();
+    private final Map<String, Entry> oiLongPool = new ConcurrentHashMap<>();
+    private final Map<String, Entry> retailShortPool = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastConfluenceAlertAt = new ConcurrentHashMap<>();
+
+    private final Object digestLock = new Object();
+    private volatile String lastDigestDate = "";
+
+    @Autowired
+    public WorkflowConfluenceService(EmailNotificationService emailService, AppProperties appProperties) {
+        this(emailService, appProperties, System::currentTimeMillis);
+    }
+
+    WorkflowConfluenceService(EmailNotificationService emailService, AppProperties appProperties, LongSupplier clock) {
+        this.emailService = emailService;
+        this.appProperties = appProperties;
+        this.clock = clock;
+    }
+
+    // ======================== 1. 潜伏观察池写入 ========================
+
+    /** 将日线分析报告中的潜伏标的写入 72h 有效观察池（支持底部吸筹、持仓背离偏多）。 */
+    public void recordDailyReport(AnalysisReport report) {
+        if (report == null || report.getCoins() == null) return;
+        long now = clock.getAsLong();
+        String type = report.getAnalysisType();
+        if (SOURCE_ACCUMULATION.equals(type)) {
+            pruneExpired(accumulationPool, now, DAILY_WATCHLIST_TTL_MS);
+            for (AnalysisReport.CoinAnalysis c : report.getCoins()) {
+                if (c.getSymbol() != null && !c.getSymbol().isBlank()) {
+                    accumulationPool.put(c.getSymbol(), new Entry(now, safe(c.getDetail())));
+                }
+            }
+        } else if (SOURCE_OI_LONG.equals(type)) {
+            pruneExpired(oiLongPool, now, DAILY_WATCHLIST_TTL_MS);
+            for (AnalysisReport.CoinAnalysis c : report.getCoins()) {
+                if (c.getSymbol() != null && !c.getSymbol().isBlank() && "long".equalsIgnoreCase(c.getSide())) {
+                    oiLongPool.put(c.getSymbol(), new Entry(now, safe(c.getDetail())));
+                }
+            }
+        }
+    }
+
+    /** 刷新每小时「散户空头拥挤」潜伏名单（4h 有效）。 */
+    public void recordRetailShortSymbols(Set<String> symbols) {
+        long now = clock.getAsLong();
+        retailShortPool.clear();
+        if (symbols == null || symbols.isEmpty()) return;
+        for (String sym : symbols) {
+            if (sym != null && !sym.isBlank()) {
+                retailShortPool.put(sym, new Entry(now, ""));
+            }
+        }
+    }
+
+    // ======================== 2. 共振查询 ========================
+
+    /** 返回某币种当前命中的所有潜伏观察池来源标签（按优先级排序）。 */
+    public List<String> getLatentSources(String symbol) {
+        if (symbol == null || symbol.isBlank()) return List.of();
+        long now = clock.getAsLong();
+        List<String> sources = new ArrayList<>(3);
+        if (isFresh(accumulationPool.get(symbol), now, DAILY_WATCHLIST_TTL_MS)) {
+            sources.add(SOURCE_ACCUMULATION);
+        }
+        if (isFresh(oiLongPool.get(symbol), now, DAILY_WATCHLIST_TTL_MS)) {
+            sources.add(SOURCE_OI_LONG);
+        }
+        if (isFresh(retailShortPool.get(symbol), now, RETAIL_WATCHLIST_TTL_MS)) {
+            sources.add(SOURCE_RETAIL_SHORT);
+        }
+        return sources;
+    }
+
+    /** 拼装统一的共振标签，例如 "🔥S级共振:底部吸筹+空头拥挤"；无潜伏来源返回空串。 */
+    public String formatLatentConfluenceTag(String symbol) {
+        List<String> sources = getLatentSources(symbol);
+        if (sources.isEmpty()) return "";
+        return "🔥S级共振:" + String.join("+", sources);
+    }
+
+    // ======================== 3. 🔥S级共振即时邮件告警 (12h 单币防重) ========================
+
+    /**
+     * 检查启动扫描结果中的 🔥S级共振（潜伏池 ∩ 点火器），对 12 小时内未告警过的币种立即发邮件。
+     */
+    public EmailNotificationService.SendOutcome notifySetupConfluenceIfAny(
+            Map<String, SetupScanService.ScanResult> scanResults) {
+        if (scanResults == null || scanResults.isEmpty() || !isMailAlertEnabled()) {
+            return new EmailNotificationService.SendOutcome(false, "邮件未开启或无扫描结果");
+        }
+        long now = clock.getAsLong();
+        pruneAlertCooldown(now);
+
+        Map<String, AlertItem> toNotify = new LinkedHashMap<>();
+        collectConfluenceItems(scanResults.get(SetupScanService.TYPE_VOLUME_SPIKE), "放量突破", now, toNotify);
+        collectConfluenceItems(scanResults.get(SetupScanService.TYPE_FLAG_BREAKOUT), "高位旗形", now, toNotify);
+        collectConfluenceItems(scanResults.get(SetupScanService.TYPE_PULLBACK_CONFIRM), "突破回踩", now, toNotify);
+
+        if (toNotify.isEmpty()) {
+            return new EmailNotificationService.SendOutcome(false, "无新增 S级共振信号");
+        }
+
+        List<AlertItem> items = new ArrayList<>(toNotify.values());
+        String subject = String.format("[ba-analysis] 🔥S级共振点火告警：共 %d 个潜伏池币种启动 (%s)",
+                items.size(), TIME_FMT.format(Instant.ofEpochMilli(now)));
+        String html = buildConfluenceAlertHtml(items, now);
+        EmailNotificationService.SendOutcome outcome = emailService.sendHtmlEmail(subject, html, "S-tier confluence");
+        if (outcome.success()) {
+            for (AlertItem item : items) {
+                lastConfluenceAlertAt.put(item.symbol(), now);
+            }
+        }
+        return outcome;
+    }
+
+    private void collectConfluenceItems(SetupScanService.ScanResult r, String triggerTitle,
+                                        long now, Map<String, AlertItem> out) {
+        if (r == null || r.matches() == null) return;
+        for (SetupScanService.SetupMatch m : r.matches()) {
+            if (m.note() == null || !m.note().startsWith("[🔥")) continue;
+            Long lastAt = lastConfluenceAlertAt.get(m.symbol());
+            if (lastAt != null && now - lastAt < ALERT_COOLDOWN_MS) continue;
+
+            int endBracket = m.note().indexOf(']');
+            String tag = endBracket > 1 ? m.note().substring(1, endBracket) : "🔥S级共振";
+            out.compute(m.symbol(), (sym, existing) -> {
+                if (existing == null) {
+                    return new AlertItem(sym, triggerTitle, tag, m.price(), m.changePercent(), m.riskReward(), m.note());
+                }
+                Set<String> triggers = new LinkedHashSet<>(List.of(existing.triggerType().split("\\+")));
+                triggers.add(triggerTitle);
+                return new AlertItem(sym, String.join("+", triggers), existing.confluenceTag(),
+                        existing.price(), existing.changePercent(), Math.max(existing.riskReward(), m.riskReward()),
+                        existing.note());
+            });
+        }
+    }
+
+    // ======================== 4. 每日 08:15 早报汇总邮件 ========================
+
+    /**
+     * 每日日线批次跑完后，汇总「底部吸筹 + 持仓背离(偏多) + 首阴日(见顶风控)」发送早报邮件（按北京日期每日防重）。
+     */
+    public EmailNotificationService.SendOutcome sendDailyMorningDigest(Map<String, AnalysisReport> dailyReports) {
+        if (dailyReports == null || dailyReports.isEmpty() || !isMailAlertEnabled()) {
+            return new EmailNotificationService.SendOutcome(false, "早报邮件未开启或无日线报告");
+        }
+        AnalysisReport accum = dailyReports.get(SOURCE_ACCUMULATION);
+        AnalysisReport oiDiv = dailyReports.get(SOURCE_OI_LONG);
+        AnalysisReport firstYin = dailyReports.get("首阴日");
+
+        int accumCount = accum != null && accum.getCoins() != null ? accum.getCoins().size() : 0;
+        List<AnalysisReport.CoinAnalysis> oiLongs = filterLongOi(oiDiv);
+        int firstYinCount = firstYin != null && firstYin.getCoins() != null ? firstYin.getCoins().size() : 0;
+        if (accumCount == 0 && oiLongs.isEmpty() && firstYinCount == 0) {
+            return new EmailNotificationService.SendOutcome(false, "今日早报无命中标的");
+        }
+
+        long now = clock.getAsLong();
+        String today = DATE_FMT.format(Instant.ofEpochMilli(now));
+        synchronized (digestLock) {
+            if (today.equals(lastDigestDate)) {
+                log.info("Daily morning digest already sent for {}, skipping duplicate", today);
+                return new EmailNotificationService.SendOutcome(false, "今日早报已发送");
+            }
+            String subject = String.format("[ba-analysis] 每日早报(%s)：底部吸筹%d · 持仓偏多%d · 首阴风控%d",
+                    today, accumCount, oiLongs.size(), firstYinCount);
+            String html = buildMorningDigestHtml(today, accum, oiLongs, firstYin);
+            EmailNotificationService.SendOutcome outcome = emailService.sendHtmlEmail(subject, html, "daily morning digest");
+            if (outcome.success()) {
+                lastDigestDate = today;
+            }
+            return outcome;
+        }
+    }
+
+    // ======================== HTML 模板与工具 ========================
+
+    private boolean isMailAlertEnabled() {
+        var mailCfg = appProperties.getFourHourAlert().getMail();
+        return mailCfg != null && mailCfg.isEnabled();
+    }
+
+    private static List<AnalysisReport.CoinAnalysis> filterLongOi(AnalysisReport oiDiv) {
+        if (oiDiv == null || oiDiv.getCoins() == null) return List.of();
+        List<AnalysisReport.CoinAnalysis> out = new ArrayList<>();
+        for (AnalysisReport.CoinAnalysis c : oiDiv.getCoins()) {
+            if ("long".equalsIgnoreCase(c.getSide())) out.add(c);
+        }
+        return out;
+    }
+
+    static String buildConfluenceAlertHtml(List<AlertItem> items, long now) {
+        StringBuilder sb = new StringBuilder(2048);
+        sb.append("<div style=\"font-family:Arial,sans-serif;font-size:13px;color:#222;\">");
+        sb.append("<h3 style=\"margin:0 0 8px 0;color:#dc2626;\">🔥 S级共振点火告警（潜伏池 + 盘中启动）</h3>");
+        sb.append("<p style=\"margin:4px 0;color:#555;\">触发时间（北京时间）：<strong>")
+          .append(TIME_FMT.format(Instant.ofEpochMilli(now)))
+          .append("</strong> · 命中数量：<strong>").append(items.size()).append("</strong>（同一币种 12h 内不重复提醒）</p>");
+        sb.append("<table style=\"border-collapse:collapse;width:100%;margin-top:10px;font-size:12px;\">");
+        sb.append("<thead><tr style=\"background:#fef2f2;text-align:left;\">")
+          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">币种</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">点火形态</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">共振来源</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">现价</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">触发涨跌</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">盈亏比</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">详情</th>")
+          .append("</tr></thead><tbody>");
+        for (AlertItem item : items) {
+            sb.append("<tr>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;font-weight:bold;\">")
+              .append(escapeHtml(item.symbol())).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;color:#16a34a;font-weight:bold;\">")
+              .append(escapeHtml(item.triggerType())).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;color:#dc2626;font-weight:bold;\">")
+              .append(escapeHtml(item.confluenceTag())).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">").append(plainPrice(item.price())).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">")
+              .append(String.format("%+.2f%%", item.changePercent() * 100)).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">")
+              .append(String.format("%.1f", item.riskReward())).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">").append(escapeHtml(item.note())).append("</td>")
+              .append("</tr>");
+        }
+        sb.append("</tbody></table></div>");
+        return sb.toString();
+    }
+
+    static String buildMorningDigestHtml(String dateStr, AnalysisReport accum,
+                                         List<AnalysisReport.CoinAnalysis> oiLongs,
+                                         AnalysisReport firstYin) {
+        StringBuilder sb = new StringBuilder(4096);
+        sb.append("<div style=\"font-family:Arial,sans-serif;font-size:13px;color:#222;\">");
+        sb.append("<h3 style=\"margin:0 0 8px 0;\">📊 ba-analysis 每日早报（").append(dateStr).append("）</h3>");
+        sb.append("<p style=\"margin:4px 0 12px 0;color:#555;\">潜伏观察池已自动载入 72 小时共振池，盘中一旦触发放量突破/旗形/回踩将自动发送 🔥S级共振 即时提醒。</p>");
+
+        appendSection(sb, "1. 底部吸筹（双轨蓄力观察池，等点火）",
+                accum != null ? accum.getCoins() : List.of(), "#16a34a", 15);
+        appendSection(sb, "2. 持仓背离（偏多吸筹）", oiLongs, "#2563eb", 15);
+        appendSection(sb, "3. 首阴日（见顶止盈 / 做空风控）",
+                firstYin != null ? firstYin.getCoins() : List.of(), "#dc2626", 15);
+
+        sb.append("</div>");
+        return sb.toString();
+    }
+
+    private static void appendSection(StringBuilder sb, String title,
+                                      List<AnalysisReport.CoinAnalysis> coins, String accent, int maxRows) {
+        sb.append("<h4 style=\"margin:14px 0 6px 0;color:").append(accent).append(";\">")
+          .append(title).append("（共 ").append(coins == null ? 0 : coins.size()).append(" 个）</h4>");
+        if (coins == null || coins.isEmpty()) {
+            sb.append("<p style=\"color:#888;margin:4px 0;\">今日无命中。</p>");
+            return;
+        }
+        sb.append("<table style=\"border-collapse:collapse;width:100%;font-size:12px;\">");
+        sb.append("<thead><tr style=\"background:#f3f4f6;text-align:left;\">")
+          .append("<th style=\"padding:5px 8px;border:1px solid #e5e7eb;\">币种</th>")
+          .append("<th style=\"padding:5px 8px;border:1px solid #e5e7eb;\">现价</th>")
+          .append("<th style=\"padding:5px 8px;border:1px solid #e5e7eb;\">评分</th>")
+          .append("<th style=\"padding:5px 8px;border:1px solid #e5e7eb;\">明细 / 盯盘点火线</th>")
+          .append("</tr></thead><tbody>");
+        int limit = Math.min(coins.size(), maxRows);
+        for (int i = 0; i < limit; i++) {
+            AnalysisReport.CoinAnalysis c = coins.get(i);
+            sb.append("<tr>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;font-weight:bold;\">")
+              .append(escapeHtml(safe(c.getSymbol()))).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">").append(plainPrice(c.getCurrentPrice())).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">")
+              .append(c.getScore() == null ? "-" : c.getScore()).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">")
+              .append(escapeHtml(safe(c.getDetail()))).append("</td>")
+              .append("</tr>");
+        }
+        sb.append("</tbody></table>");
+    }
+
+    private static boolean isFresh(Entry e, long now, long ttlMs) {
+        return e != null && now - e.updatedAt() <= ttlMs;
+    }
+
+    private static void pruneExpired(Map<String, Entry> map, long now, long ttlMs) {
+        map.entrySet().removeIf(e -> now - e.getValue().updatedAt() > ttlMs);
+    }
+
+    private void pruneAlertCooldown(long now) {
+        lastConfluenceAlertAt.entrySet().removeIf(e -> now - e.getValue() > ALERT_COOLDOWN_MS);
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s;
+    }
+
+    private static String plainPrice(double price) {
+        if (!Double.isFinite(price)) return "0";
+        return BigDecimal.valueOf(price).stripTrailingZeros().toPlainString();
+    }
+
+    private static String escapeHtml(String s) {
+        if (s == null) return "";
+        return s.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;");
+    }
+}

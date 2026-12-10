@@ -138,6 +138,8 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
         Map<String, List<OpenInterestData>> oiMap =
                 dataFetchService.fetchOpenInterestHistoryBatch(symbols, OI_POINTS);
         if (oiMap == null) oiMap = Collections.emptyMap();
+        Map<String, Double> fundingMap = dataFetchService.getLastFundingRates();
+        if (fundingMap == null) fundingMap = Collections.emptyMap();
 
         List<AnalysisReport.CoinAnalysis> matched = new ArrayList<>();
 
@@ -162,13 +164,27 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
             avgVol20 /= liqWindow;
             if (minLiquidityUsdt > 0 && avgVol20 < minLiquidityUsdt) continue;
 
-            // === Gate 3: 还在坑里(未加速破位, 也未当日暴涨启动) ===
+            // === Gate 3: 还在坑里(未加速破位, 未持续阴跌创新低, 也未当日暴涨启动) ===
             double todayChg = (currentPrice / openPrice - 1) * 100;
             if (todayChg < -5.0 || todayChg >= maxDailyRisePercent) continue;
 
             double close3dAgo = window.get(e - 3).getClosePrice();
             double chg3d = close3dAgo > 0 ? (currentPrice / close3dAgo - 1) * 100 : 0;
             if (chg3d < -6.0 || chg3d > 10.0) continue;
+
+            // 防"每天阴跌1.5%连跌10天"式缓跌通道: 当日收阴且创近5日收盘新低(且低于MA5)则视为仍在阴跌中继
+            double minPrev4Close = Double.POSITIVE_INFINITY;
+            double sum5Close = currentPrice;
+            for (int i = e - 4; i < e; i++) {
+                double c = window.get(i).getClosePrice();
+                if (c < minPrev4Close) minPrev4Close = c;
+                sum5Close += c;
+            }
+            double ma5 = sum5Close / 5.0;
+            if (currentPrice <= openPrice && currentPrice < minPrev4Close && currentPrice < ma5) continue;
+
+            Double fundingRate = fundingMap.get(symbol);
+            boolean negFunding = fundingRate != null && fundingRate < 0;
 
             // === 5日币本位OI净增与递增天数 ===
             double oiRisePct = 0;
@@ -202,7 +218,7 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
             double legVolMult = 0;
             double legOrigin = 0;
             int legStartIdx = 0;
-            double peak5Vol = 0;
+            double legAvg5Vol = 0;
             double swingHigh = 0;
             int swingHighIdx = 0;
             for (int i = 0; i <= e; i++) {
@@ -215,18 +231,28 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
                     double sum5Vol = 0;
                     for (int j = i - 4; j <= i; j++) sum5Vol += window.get(j).getQuoteVolume();
                     double avg5Vol = sum5Vol / 5.0;
-                    peak5Vol = Math.max(peak5Vol, avg5Vol);
 
                     double baseClose = window.get(i - 4).getClosePrice();
                     double r5 = baseClose > 0 ? (window.get(i).getClosePrice() / baseClose - 1) * 100 : 0;
                     if (r5 > legRet) {
                         legRet = r5;
+                        legAvg5Vol = avg5Vol;
                         legVolMult = avgVol60 > 0 ? avg5Vol / avgVol60 : 0;
                         double baseOpen = window.get(i - 4).getOpenPrice();
                         legOrigin = baseOpen > 0 ? Math.min(baseClose, baseOpen) : baseClose;
                         legStartIdx = i - 4;
                     }
                 }
+            }
+
+            // 峰值量限定在主升波段 [legStartIdx, swingHighIdx+2] 内计算，防止把 50 天前的恐慌暴跌天量当成主升峰值量
+            double peak5Vol = legAvg5Vol;
+            int peakVolFrom = Math.max(4, legStartIdx + 4);
+            int peakVolTo = Math.min(e, Math.max(peakVolFrom, swingHighIdx + 2));
+            for (int i = peakVolFrom; i <= peakVolTo; i++) {
+                double sum5Vol = 0;
+                for (int j = i - 4; j <= i; j++) sum5Vol += window.get(j).getQuoteVolume();
+                peak5Vol = Math.max(peak5Vol, sum5Vol / 5.0);
             }
 
             double drawdown = swingHigh > 0 ? (swingHigh - currentPrice) / swingHigh * 100 : 0;
@@ -271,6 +297,9 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
                 if (oiRisePct >= 10.0 && oiUpDays >= 3) {
                     t1Score += 5;
                 }
+                if (negFunding) {
+                    t1Score += 5;
+                }
                 t1Score = Math.min(100, t1Score);
             }
 
@@ -284,13 +313,34 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
 
             double close10dAgo = window.get(e - 10).getClosePrice();
             double chg10d = close10dAgo > 0 ? (currentPrice / close10dAgo - 1) * 100 : 100.0;
+            double minClose10 = currentPrice;
+            for (int i = Math.max(0, e - 9); i <= e; i++) {
+                double c = window.get(i).getClosePrice();
+                if (c > 0 && c < minClose10) minClose10 = c;
+            }
+            double range10Pct = minClose10 > 0 ? (maxClose10 - minClose10) / minClose10 * 100 : 100.0;
+
+            // 近 5 日主动买盘占比（有 taker_buy_quote 数据时区分多头暗中吸筹与空头加空砸盘）
+            double takerBuy5 = 0;
+            double quoteVol5 = 0;
+            for (int i = e - 4; i <= e; i++) {
+                KlineData bar = window.get(i);
+                double qv = bar.getQuoteVolume();
+                double tb = parseDoubleSafe(bar.getTakerBuyQuoteAssetVolume());
+                if (qv > 0 && tb > 0 && tb <= qv) {
+                    quoteVol5 += qv;
+                    takerBuy5 += tb;
+                }
+            }
+            double takerBuyRatio5 = quoteVol5 > 0 ? takerBuy5 / quoteVol5 : Double.NaN;
 
             int t2Score = 0;
             String t2Tag = "[首波OI潜伏]";
             double bestFpVolMult = 0;
             double dry3Ratio = 1.0;
-            if (currentPrice <= pLowThreshold && Math.abs(chg10d) <= 15.0) {
-                boolean hasOi = oiRisePct >= minOiRisePercent && oiUpDays >= 3;
+            if (currentPrice <= pLowThreshold && Math.abs(chg10d) <= 15.0 && range10Pct <= 20.0) {
+                boolean takerNotBearish = !Double.isFinite(takerBuyRatio5) || takerBuyRatio5 >= 0.50 || negFunding;
+                boolean hasOi = oiRisePct >= minOiRisePercent && oiUpDays >= 3 && takerNotBearish;
                 boolean hasFootprint = false;
                 for (int i = Math.max(0, e - 14); i <= e - 2; i++) {
                     KlineData bar = window.get(i);
@@ -322,6 +372,9 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
                     if (todayBull) {
                         t2Score += 10;
                     }
+                    if (negFunding) {
+                        t2Score += 5;
+                    }
                     t2Score = Math.min(100, t2Score);
                     t2Tag = (hasOi && validFootprint) ? "[首波OI+试盘]"
                             : hasOi ? "[首波OI潜伏]" : "[首波试盘潜伏]";
@@ -331,23 +384,24 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
             int totalScore = Math.max(t1Score, t2Score);
             if (totalScore < minScore) continue;
 
+            String fundingNote = fundingRate != null ? String.format(" 费率%+.4f%%", fundingRate * 100) : "";
             String detail;
             if (t1Score >= t2Score) {
                 String tag = (oiRisePct >= 10.0 && oiUpDays >= 3) ? "[二波缩量+OI增]" : "[二波缩量坑]";
-                double triggerVolUsdt = dry5Vol * 5.0;
+                double triggerVolUsdt = Math.max(dry5Vol * 3.0, avgVol20 * 1.5);
                 detail = String.format(
-                        "蓄力%d %s | 前波5日%+.0f%%(%.1fx) 距前高%.4f回撤%.1f%% 近5日缩量至峰值%.1f%% 今日%+.1f%% 3日%+.1f%% | 盯盘点火: 放量站上%.4f 且 日额>%s",
+                        "蓄力%d %s | 前波5日%+.0f%%(%.1fx) 距前高%.4f回撤%.1f%% 近5日缩量至峰值%.1f%% 今日%+.1f%% 3日%+.1f%%%s | 盯盘点火: 放量站上%.4f 且 日额>%s",
                         totalScore, tag, legRet, legVolMult, swingHigh, drawdown, dryRatio * 100,
-                        todayChg, chg3d, maxClose5, formatUsdt(triggerVolUsdt));
+                        todayChg, chg3d, fundingNote, maxClose5, formatUsdt(triggerVolUsdt));
             } else {
                 double triggerVolUsdt = avgVol20 * 2.0;
                 String evidence = t2Tag.equals("[首波试盘潜伏]")
                         ? String.format("试盘%.1fx后近3日缩量%.2fx", bestFpVolMult, dry3Ratio)
                         : String.format("5日OI%+.1f%%(%d天增)", oiRisePct, oiUpDays);
                 detail = String.format(
-                        "蓄力%d %s | %d日%.0f%%分位 10日横盘%+.1f%% %s 今日%+.1f%% | 盯盘点火: 放量站上%.4f 且 日额>%s",
+                        "蓄力%d %s | %d日%.0f%%分位 10日横盘%+.1f%% %s 今日%+.1f%%%s | 盯盘点火: 放量站上%.4f 且 日额>%s",
                         totalScore, t2Tag, lookbackDays, closePercentile, chg10d, evidence,
-                        todayChg, maxClose10, formatUsdt(triggerVolUsdt));
+                        todayChg, fundingNote, maxClose10, formatUsdt(triggerVolUsdt));
             }
 
             matched.add(AnalysisReport.CoinAnalysis.builder()
@@ -375,6 +429,15 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
             if (v <= value) count++;
         }
         return count * 100.0 / sorted.size();
+    }
+
+    private static double parseDoubleSafe(String s) {
+        if (s == null || s.isBlank()) return 0;
+        try {
+            return Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private static String formatUsdt(double usdt) {

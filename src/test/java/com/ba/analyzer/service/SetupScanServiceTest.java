@@ -477,4 +477,100 @@ class SetupScanServiceTest {
 
         assertThat(service.scanAll().get(SetupScanService.TYPE_RETAIL_SHORT).matchedCount()).isZero();
     }
+
+    @Test
+    void volumeSpikeRejectsFarAboveBreakoutAndWeakTakerBuyRatio() {
+        // 1) 开盘 2.0 早已大幅远离 20 日高 1.5 (+33% > 15% 上限)，属于加速末端追高，应拒绝
+        List<KlineData> chase = flatBars(now - 2 * H, 24, 1.8, 1_000_000);
+        chase.add(bar(now - H, 2.0, 2.3, 1.98, 2.25, 20_000_000));
+        stub(chase, flatDaily(20, 1.5, 1.0, 1.2));
+        assertThat(service.scanAll().get(SetupScanService.TYPE_VOLUME_SPIKE).matchedCount()).isZero();
+
+        // 2) 主动买盘占比仅 30% (< 50%)，属于拉高对倒出货假放量，应拒绝
+        List<KlineData> fakeVol = flatBars(now - 2 * H, 24, 1.0, 1_000_000);
+        KlineData trig = bar(now - H, 1.0, 1.8, 0.98, 1.75, 20_000_000);
+        trig.setTakerBuyQuoteAssetVolume("6000000"); // 30%
+        fakeVol.add(trig);
+        stub(fakeVol, flatDaily(20, 1.5, 1.0, 1.2));
+        assertThat(service.scanAll().get(SetupScanService.TYPE_VOLUME_SPIKE).matchedCount()).isZero();
+    }
+
+    @Test
+    void flagBreakoutUsesSwingLowPriorGainAndEnforcesFlagVolumeContraction() {
+        // 30 天前收盘 3.0，中途第 15 天砸到 1.0，随后暴涨至 3.2 走高位旗形（相对波段低点 1.0 已涨 +230%）
+        List<KlineData> h1 = new ArrayList<>();
+        // 旗杆 10 根高量 5_000_000，旗形 10 根缩量 1_000_000 (0.2x <= 0.7x)
+        for (int i = 19; i >= 11; i--) h1.add(bar(now - H - i * H, 3.0, 3.0, 3.0, 3.0, 5_000_000));
+        for (int i = 10; i >= 1; i--) h1.add(bar(now - H - i * H, 3.05, 3.2, 3.0, 3.05, 1_000_000));
+        h1.add(bar(now - H, 3.1, 3.35, 3.05, 3.3, 2_000_000));
+
+        List<KlineData> d1 = flatDaily(32, 3.1, 2.9, 3.0);
+        d1.set(15, daily(now - 2 * D - 16 * D, 1.2, 0.95, 1.0)); // 中途挖坑最低收盘 1.0
+        stub(h1, d1);
+
+        props.getSetupScan().getFlagBreakout().setMaxFlagToPoleVolumeRatio(0.7);
+        SetupScanService.ScanResult ok = service.scanAll().get(SetupScanService.TYPE_FLAG_BREAKOUT);
+        assertThat(ok.matchedCount()).isEqualTo(1);
+        assertThat(ok.matches().get(0).priorGainPercent()).isGreaterThan(2.0);
+
+        // 若旗形放量与旗杆持平 (1.0x > 0.7x)，应被缩量整理条件过滤（新建 K 线避免 KlineData 解析缓存）
+        List<KlineData> noisyH1 = new ArrayList<>();
+        for (int i = 19; i >= 11; i--) noisyH1.add(bar(now - H - i * H, 3.0, 3.0, 3.0, 3.0, 5_000_000));
+        for (int i = 10; i >= 1; i--) noisyH1.add(bar(now - H - i * H, 3.05, 3.2, 3.0, 3.05, 5_000_000));
+        noisyH1.add(bar(now - H, 3.1, 3.35, 3.05, 3.3, 9_000_000));
+        stub(noisyH1, d1);
+        assertThat(service.scanAll().get(SetupScanService.TYPE_FLAG_BREAKOUT).matchedCount()).isZero();
+    }
+
+    @Test
+    void pullbackConfirmSupportsMultiBarImpulseAndRejectsWeakConfirmWick() {
+        props.getSetupScan().getPullbackConfirm().setMinSpikeChangePercent(20.0);
+        props.getSetupScan().getPullbackConfirm().setMinSpikeVolumeMultiple(10.0);
+        props.getSetupScan().getPullbackConfirm().setMaxSpikeBars(3);
+
+        // 2 根连续 1h 阳线合计涨 +30% (1.0 -> 1.15 -> 1.30), 均量 15x -> 缩量回踩至 1.12 -> 放量阳线确认
+        long spikeT = now - 7 * H;
+        List<KlineData> h1 = flatBars(now - 8 * H, 44, 1.0, 1_000_000);
+        h1.add(bar(spikeT, 1.0, 1.16, 0.99, 1.15, 15_000_000));
+        h1.add(bar(spikeT + H, 1.15, 1.32, 1.14, 1.30, 15_000_000));
+        h1.add(bar(spikeT + 2 * H, 1.30, 1.30, 1.20, 1.22, 5_000_000));
+        h1.add(bar(spikeT + 3 * H, 1.22, 1.23, 1.15, 1.16, 4_000_000));
+        h1.add(bar(spikeT + 4 * H, 1.16, 1.18, 1.12, 1.14, 3_000_000));
+        h1.add(bar(spikeT + 5 * H, 1.14, 1.15, 1.12, 1.13, 3_000_000));
+        h1.add(bar(now - H, 1.13, 1.20, 1.12, 1.19, 6_000_000)); // 实体强收阳，rr = (1.32-1.19)/(1.19-1.12) = 1.85
+        stub(h1, flatDaily(20, 1.32, 1.0, 1.15));
+
+        SetupScanService.ScanResult ok = service.scanAll().get(SetupScanService.TYPE_PULLBACK_CONFIRM);
+        assertThat(ok.matchedCount()).isEqualTo(1);
+
+        // 若确认根变成冲高回落长上影 (closePos = 0.2 < 0.55)，应拒绝
+        h1.set(h1.size() - 1, bar(now - H, 1.13, 1.31, 1.12, 1.16, 6_000_000));
+        assertThat(service.scanAll().get(SetupScanService.TYPE_PULLBACK_CONFIRM).matchedCount()).isZero();
+    }
+
+    @Test
+    void retailShortRejectsMissingOiAndTagsConfluenceWithVolumeSpike() {
+        // 1) OI 缺失时不得静默按 0% 放行
+        List<LongShortRatioData> retail = List.of(lsr("GLOBAL_ACCOUNT", now - H, 0.40));
+        stubRetail(retail, topRising(), List.of());
+        assertThat(service.scanAll().get(SetupScanService.TYPE_RETAIL_SHORT).matchedCount()).isZero();
+
+        // 2) 同时命中 volume-spike 与 retail-short 时，应自动打上 [🔥共振:空头拥挤] 标签
+        List<KlineData> spikeH1 = flatBars(now - 2 * H, 24, 1.0, 1_000_000);
+        spikeH1.add(bar(now - H, 1.0, 1.75, 0.99, 1.70, 20_000_000));
+        stub(spikeH1, flatDaily(20, 1.5, 1.0, 1.2));
+        when(dataFetch.getLongShortRatioBatch(anyList(), eq("GLOBAL_ACCOUNT"), anyString(), anyInt()))
+                .thenReturn(Map.of("AAAUSDT", retail));
+        when(dataFetch.getLongShortRatioBatch(anyList(), eq("TOP_POSITION"), anyString(), anyInt()))
+                .thenReturn(Map.of("AAAUSDT", topRising()));
+        when(dataFetch.fetchOpenInterestHistoryBatch(anyList(), eq("1h"), anyInt()))
+                .thenReturn(Map.of("AAAUSDT", flatOi()));
+
+        Map<String, SetupScanService.ScanResult> res = service.scanAll();
+        assertThat(res.get(SetupScanService.TYPE_RETAIL_SHORT).matchedCount()).isEqualTo(1);
+        assertThat(res.get(SetupScanService.TYPE_VOLUME_SPIKE).matchedCount()).isEqualTo(1);
+        assertThat(res.get(SetupScanService.TYPE_VOLUME_SPIKE).matches().get(0).note())
+                .startsWith("[🔥共振:空头拥挤]");
+        assertThat(service.getCachedMatchedSymbols(SetupScanService.TYPE_VOLUME_SPIKE)).contains("AAAUSDT");
+    }
 }

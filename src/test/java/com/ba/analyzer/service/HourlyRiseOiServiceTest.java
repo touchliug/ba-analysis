@@ -387,5 +387,14 @@ class HourlyRiseOiServiceTest {
 
         props.getHourlyScan().setMinPriceChangePercent(3.0);    // 样本 400 万 & +4% 均达标
         assertThat(strictVol.scan(4).matchedCount()).isEqualTo(1);
+
+        // OI 净增门槛测试: 样本 OI 增 +10%，设 15% 应过滤，设 5% 应通过
+        props.getHourlyScan().setMinOiChangePercent(15.0);
+        assertThat(strictVol.scan(4).matchedCount()).isZero();
+        props.getHourlyScan().setMinOiChangePercent(5.0);
+        when(dataFetch.getLastFundingRates()).thenReturn(Map.of("BTCUSDT", -0.0005));
+        HourlyRiseOiService.ScanResult ok = strictVol.scan(4);
+        assertThat(ok.matchedCount()).isEqualTo(1);
+        assertThat(ok.matches().get(0).fundingRate()).isEqualTo(-0.0005);
     }
 }

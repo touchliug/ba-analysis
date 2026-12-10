@@ -108,6 +108,9 @@ binance:
       max-stop-loss-pct: 15.0
       min-score: 0
       min-funding-rate: -0.001
+      min-liquidity-usdt: 2000000
+      min-risk-reward: 1.2
+      retrace-take-profit-ratio: 0.382
 
     # 合并原 N日高低点 + N日最低
     n-day-range:
@@ -201,6 +204,8 @@ binance:
     periods: 4
     min-quote-volume24h: 2000000
     min-price-change-percent: 1.5
+    min-oi-change-percent: 2.0
+    min-excess-over-btc-percent: 0.5
 
   # 4h K线连涨后台监控与邮件告警 (独立页面, 不进分析器框架)
   four-hour-alert:
@@ -208,6 +213,9 @@ binance:
     periods: 2
     min-quote-volume24h: 2000000
     min-window-change-percent: 2.0
+    min-last-bar-volume-ratio: 1.3
+    min-last-bar-close-position: 0.5
+    min-excess-over-btc-percent: 1.0
     mail:
       enabled: true
       from: 739944727@qq.com
@@ -226,22 +234,28 @@ binance:
       min-close-position: 0.55
       breakout-days: 20
       require-breakout: true
+      max-distance-above-breakout-percent: 15
+      min-taker-buy-ratio: 0.50
     flag-breakout:
       prior-gain-days: 30
-      min-prior-gain-percent: 100
+      min-prior-gain-percent: 50
       flag-bars: 10
       max-flag-range-percent: 8
       max-pullback-from-peak-percent: 20
+      max-flag-to-pole-volume-ratio: 0.7
       min-breakout-volume-multiple: 1.5
       target-flag-heights: 2
     pullback-confirm:
       spike-lookback-bars: 48
-      min-spike-change-percent: 30
-      min-spike-volume-multiple: 20
+      min-spike-change-percent: 20
+      min-spike-volume-multiple: 10
+      max-spike-bars: 3
       min-retrace: 0.382
       max-retrace: 0.786
       max-pullback-volume-ratio: 0.5
       min-confirm-volume-ratio: 1
+      min-confirm-close-position: 0.55
+      min-risk-reward: 1.2
     retail-short:
       period: 1h
       max-retail-ratio: 0.55

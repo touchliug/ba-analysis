@@ -50,7 +50,8 @@ public class HourlyRiseOiService {
     public record Match(String symbol, double price, double priceChangePercent,
                         double oiChangePercent, int periods, long windowStart,
                         long windowEnd, long oiStartTime, long oiEndTime,
-                        double quoteVolume24h) {
+                        double quoteVolume24h, double excessOverBtcPercent,
+                        double fundingRate, String confluenceTag) {
     }
 
     /** 一次扫描的完整结果。 */
@@ -68,6 +69,7 @@ public class HourlyRiseOiService {
     private final DataFetchService dataFetchService;
     private final SymbolService symbolService;
     private final AppProperties appProperties;
+    private final WorkflowConfluenceService workflowConfluenceService;
     private final long lockWaitMs;
     private final java.util.function.LongSupplier clock;
     private final Map<Integer, ScanResult> slots = new ConcurrentHashMap<>();
@@ -78,28 +80,37 @@ public class HourlyRiseOiService {
     @org.springframework.beans.factory.annotation.Autowired
     public HourlyRiseOiService(DataFetchService dataFetchService,
                                SymbolService symbolService,
-                               ObjectProvider<AppProperties> appPropertiesProvider) {
+                               ObjectProvider<AppProperties> appPropertiesProvider,
+                               ObjectProvider<WorkflowConfluenceService> workflowConfluenceProvider) {
         this(dataFetchService, symbolService,
                 appPropertiesProvider == null ? null : appPropertiesProvider.getIfAvailable(),
+                workflowConfluenceProvider == null ? null : workflowConfluenceProvider.getIfAvailable(),
                 DEFAULT_LOCK_WAIT_MS, System::currentTimeMillis);
     }
 
     public HourlyRiseOiService(DataFetchService dataFetchService, SymbolService symbolService) {
-        this(dataFetchService, symbolService, null, DEFAULT_LOCK_WAIT_MS, System::currentTimeMillis);
+        this(dataFetchService, symbolService, null, null, DEFAULT_LOCK_WAIT_MS, System::currentTimeMillis);
     }
 
     /** 供测试注入锁等待时长与时钟。 */
     HourlyRiseOiService(DataFetchService dataFetchService, SymbolService symbolService,
                         long lockWaitMs, java.util.function.LongSupplier clock) {
-        this(dataFetchService, symbolService, null, lockWaitMs, clock);
+        this(dataFetchService, symbolService, null, null, lockWaitMs, clock);
     }
 
     HourlyRiseOiService(DataFetchService dataFetchService, SymbolService symbolService,
                         AppProperties appProperties, long lockWaitMs,
                         java.util.function.LongSupplier clock) {
+        this(dataFetchService, symbolService, appProperties, null, lockWaitMs, clock);
+    }
+
+    HourlyRiseOiService(DataFetchService dataFetchService, SymbolService symbolService,
+                        AppProperties appProperties, WorkflowConfluenceService workflowConfluenceService,
+                        long lockWaitMs, java.util.function.LongSupplier clock) {
         this.dataFetchService = dataFetchService;
         this.symbolService = symbolService;
         this.appProperties = appProperties;
+        this.workflowConfluenceService = workflowConfluenceService;
         this.lockWaitMs = lockWaitMs;
         this.clock = clock;
     }
@@ -172,8 +183,12 @@ public class HourlyRiseOiService {
         Map<String, List<KlineData>> klineMap = dataFetchService.fetchKlines(symbols, "1h", limit);
         Map<String, List<OpenInterestData>> oiMap =
                 dataFetchService.fetchOpenInterestHistoryBatch(symbols, "1h", limit);
+        Map<String, Double> fundingMap = dataFetchService.getLastFundingRates();
         if (klineMap == null) klineMap = Map.of();
         if (oiMap == null) oiMap = Map.of();
+        if (fundingMap == null) fundingMap = Map.of();
+
+        double btcWindowChange = computeBtcWindowChange(klineMap.get("BTCUSDT"), n, startedAt);
 
         List<Match> matches = new ArrayList<>();
         int skippedNoOi = 0;
@@ -221,10 +236,12 @@ public class HourlyRiseOiService {
             double startOi = sumOpenInterest(oiStart);
             double endOi = sumOpenInterest(oiEnd);
             if (startOi <= 0 || endOi <= startOi) continue;
+            double oiChange = endOi / startOi - 1;
 
             double price = last.getClosePrice();
             double firstOpen = first.getOpenPrice();
             double priceChange = firstOpen <= 0 ? 0 : price / firstOpen - 1;
+            double excessOverBtc = Double.isFinite(btcWindowChange) ? priceChange - btcWindowChange : priceChange;
             int qvFrom = Math.max(0, closed.size() - 24);
             double quoteVolume24h = 0;
             for (KlineData k : closed.subList(qvFrom, closed.size())) {
@@ -233,14 +250,24 @@ public class HourlyRiseOiService {
 
             double minQv = appProperties != null ? appProperties.getHourlyScan().getMinQuoteVolume24h() : 0;
             double minChgPct = appProperties != null ? appProperties.getHourlyScan().getMinPriceChangePercent() : 0;
+            double minOiPct = appProperties != null ? appProperties.getHourlyScan().getMinOiChangePercent() : 0;
+            double minExcessPct = appProperties != null ? appProperties.getHourlyScan().getMinExcessOverBtcPercent() : 0;
             if (minQv > 0 && quoteVolume24h < minQv) continue;
             if (minChgPct > 0 && priceChange * 100 < minChgPct) continue;
+            if (minOiPct > 0 && oiChange * 100 < minOiPct) continue;
+            if (minExcessPct > 0 && Double.isFinite(btcWindowChange) && excessOverBtc * 100 < minExcessPct) continue;
 
-            matches.add(new Match(symbol, price, priceChange, endOi / startOi - 1, n,
-                    windowStart, windowEnd, oiStart.getTimestamp(), oiEnd.getTimestamp(), quoteVolume24h));
+            double fundingRate = fundingMap.getOrDefault(symbol, 0.0);
+            String confluenceTag = workflowConfluenceService != null
+                    ? workflowConfluenceService.formatLatentConfluenceTag(symbol) : "";
+
+            matches.add(new Match(symbol, price, priceChange, oiChange, n,
+                    windowStart, windowEnd, oiStart.getTimestamp(), oiEnd.getTimestamp(),
+                    quoteVolume24h, excessOverBtc, fundingRate, confluenceTag));
         }
 
-        matches.sort(Comparator.comparingDouble(Match::oiChangePercent).reversed()
+        matches.sort(Comparator.comparingInt((Match m) -> m.confluenceTag().isEmpty() ? 1 : 0)
+                .thenComparing(Comparator.comparingDouble(Match::oiChangePercent).reversed())
                 .thenComparing(Comparator.comparingDouble(Match::priceChangePercent).reversed()));
 
         ScanResult result = new ScanResult(startedAt, symbols.size(), matches.size(), n,
@@ -285,5 +312,19 @@ public class HourlyRiseOiService {
             if (t >= minTs && t <= maxTs && (best == null || t > best.getTimestamp())) best = o;
         }
         return best;
+    }
+
+    private static double computeBtcWindowChange(List<KlineData> btcAll, int n, long startedAt) {
+        if (btcAll == null || btcAll.isEmpty()) return Double.NaN;
+        List<KlineData> closed = new ArrayList<>();
+        for (KlineData k : btcAll) {
+            if (k.getCloseTime() < startedAt) closed.add(k);
+        }
+        if (closed.size() < n) return Double.NaN;
+        KlineData last = closed.get(closed.size() - 1);
+        if (startedAt - last.getCloseTime() > KLINE_STALE_MS) return Double.NaN;
+        KlineData first = closed.get(closed.size() - n);
+        if (first.getOpenPrice() <= 0) return Double.NaN;
+        return last.getClosePrice() / first.getOpenPrice() - 1;
     }
 }

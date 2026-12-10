@@ -101,6 +101,9 @@ binance:
       max-stop-loss-pct: 15.0
       min-score: 0
       min-funding-rate: -0.001
+      min-liquidity-usdt: 2000000
+      min-risk-reward: 1.2
+      retrace-take-profit-ratio: 0.382
 
     # N日高低点 + 现价位置, 标记豹子号/整数关口
     n-day-range:
@@ -190,6 +193,8 @@ binance:
     periods: 4
     min-quote-volume24h: 2000000
     min-price-change-percent: 1.5
+    min-oi-change-percent: 2.0
+    min-excess-over-btc-percent: 0.5
 
   # 4h K线连涨后台监控与邮件告警 (独立页面)
   four-hour-alert:
@@ -197,6 +202,9 @@ binance:
     periods: 2
     min-quote-volume24h: 2000000
     min-window-change-percent: 2.0
+    min-last-bar-volume-ratio: 1.3
+    min-last-bar-close-position: 0.5
+    min-excess-over-btc-percent: 1.0
     mail:
       enabled: false
       from: ""
@@ -215,22 +223,28 @@ binance:
       min-close-position: 0.55    # 收盘落在振幅上半区, 过滤冲高回落长上影
       breakout-days: 20           # 突破参考: 前 N 个交易日最高价
       require-breakout: true      # 纯放量不突破不出信号
+      max-distance-above-breakout-percent: 15 # 触发根开盘距20日高最大偏离%, 过滤加速末端追高
+      min-taker-buy-ratio: 0.50   # 触发根主动买盘占比下限(数据缺失时不拦截)
     flag-breakout:
       prior-gain-days: 30         # 前置涨幅回看天数
-      min-prior-gain-percent: 100 # 前置涨幅下限, 过滤没有主升浪的币
+      min-prior-gain-percent: 50  # 波段最低点至最高点前置涨幅下限%
       flag-bars: 10               # 旗形由多少根 1h 组成
       max-flag-range-percent: 8   # 旗形振幅上限
       max-pullback-from-peak-percent: 20 # 旗形下沿距波段最高价最大回撤上限%
+      max-flag-to-pole-volume-ratio: 0.7 # 旗形均量 / 旗杆期均量上限(要求缩量整理)
       min-breakout-volume-multiple: 1.5
       target-flag-heights: 2      # 目标 = 旗形上沿 + 旗高 × 此倍数
     pullback-confirm:
       spike-lookback-bars: 48     # 在最近多少根 1h 里找脉冲
-      min-spike-change-percent: 30
-      min-spike-volume-multiple: 20
+      min-spike-change-percent: 20
+      min-spike-volume-multiple: 10
+      max-spike-bars: 3           # 最多允许 N 根连续 1h 阳线合并识别脉冲
       min-retrace: 0.382
       max-retrace: 0.786
       max-pullback-volume-ratio: 0.5   # 回踩段均量 / 脉冲根量
       min-confirm-volume-ratio: 1
+      min-confirm-close-position: 0.55 # 确认根收盘位置下限(过滤长上影假确认)
+      min-risk-reward: 1.2        # 最低盈亏比过滤
     retail-short:
       period: 1h
       max-retail-ratio: 0.55      # 散户账户多空比上限 (0.55 ≈ 35% 做多)

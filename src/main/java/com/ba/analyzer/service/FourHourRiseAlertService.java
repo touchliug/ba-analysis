@@ -3,6 +3,7 @@ package com.ba.analyzer.service;
 import com.ba.analyzer.config.AppProperties;
 import com.ba.analyzer.model.KlineData;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -14,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -58,7 +60,10 @@ public class FourHourRiseAlertService {
             long windowStart,
             long windowEnd,
             double lastBarQuoteVolume,
-            double quoteVolume24h) {
+            double quoteVolume24h,
+            double excessOverBtcPercent,
+            double lastBarVolumeRatio,
+            String confluenceTag) {
     }
 
     public record MailStatus(
@@ -94,6 +99,8 @@ public class FourHourRiseAlertService {
     private final SymbolService symbolService;
     private final EmailNotificationService emailService;
     private final AppProperties appProperties;
+    private final SetupScanService setupScanService;
+    private final WorkflowConfluenceService workflowConfluenceService;
     private final long lockWaitMs;
     private final LongSupplier clock;
 
@@ -112,8 +119,12 @@ public class FourHourRiseAlertService {
             DataFetchService dataFetchService,
             SymbolService symbolService,
             EmailNotificationService emailService,
-            AppProperties appProperties) {
+            AppProperties appProperties,
+            ObjectProvider<SetupScanService> setupScanProvider,
+            ObjectProvider<WorkflowConfluenceService> workflowConfluenceProvider) {
         this(dataFetchService, symbolService, emailService, appProperties,
+                setupScanProvider == null ? null : setupScanProvider.getIfAvailable(),
+                workflowConfluenceProvider == null ? null : workflowConfluenceProvider.getIfAvailable(),
                 DEFAULT_LOCK_WAIT_MS, System::currentTimeMillis);
     }
 
@@ -124,10 +135,35 @@ public class FourHourRiseAlertService {
             AppProperties appProperties,
             long lockWaitMs,
             LongSupplier clock) {
+        this(dataFetchService, symbolService, emailService, appProperties, null, null, lockWaitMs, clock);
+    }
+
+    FourHourRiseAlertService(
+            DataFetchService dataFetchService,
+            SymbolService symbolService,
+            EmailNotificationService emailService,
+            AppProperties appProperties,
+            SetupScanService setupScanService,
+            long lockWaitMs,
+            LongSupplier clock) {
+        this(dataFetchService, symbolService, emailService, appProperties, setupScanService, null, lockWaitMs, clock);
+    }
+
+    FourHourRiseAlertService(
+            DataFetchService dataFetchService,
+            SymbolService symbolService,
+            EmailNotificationService emailService,
+            AppProperties appProperties,
+            SetupScanService setupScanService,
+            WorkflowConfluenceService workflowConfluenceService,
+            long lockWaitMs,
+            LongSupplier clock) {
         this.dataFetchService = dataFetchService;
         this.symbolService = symbolService;
         this.emailService = emailService;
         this.appProperties = appProperties;
+        this.setupScanService = setupScanService;
+        this.workflowConfluenceService = workflowConfluenceService;
         this.lockWaitMs = lockWaitMs;
         this.clock = clock;
     }
@@ -212,6 +248,19 @@ public class FourHourRiseAlertService {
         long maxWindowStart = 0L;
         long maxWindowEnd = 0L;
 
+        // 计算 BTC 同窗口 4h 涨跌幅作为大盘基准（用于过滤大盘普涨跟风币并展示相对强弱）
+        double btcWindowChange = computeBtcWindowChange(klineMap.get("BTCUSDT"), n, startedAt);
+
+        // 轻量读取启动扫描内存缓存，用于跨策略共振打标（纯内存读取，不触发新扫描）
+        Set<String> spikeSyms = setupScanService != null
+                ? setupScanService.getCachedMatchedSymbols(SetupScanService.TYPE_VOLUME_SPIKE) : Set.of();
+        Set<String> flagSyms = setupScanService != null
+                ? setupScanService.getCachedMatchedSymbols(SetupScanService.TYPE_FLAG_BREAKOUT) : Set.of();
+        Set<String> pullbackSyms = setupScanService != null
+                ? setupScanService.getCachedMatchedSymbols(SetupScanService.TYPE_PULLBACK_CONFIRM) : Set.of();
+        Set<String> retailShortSyms = setupScanService != null
+                ? setupScanService.getCachedMatchedSymbols(SetupScanService.TYPE_RETAIL_SHORT) : Set.of();
+
         for (Map.Entry<String, List<KlineData>> entry : klineMap.entrySet()) {
             String symbol = entry.getKey();
             List<KlineData> all = entry.getValue();
@@ -258,16 +307,45 @@ public class FourHourRiseAlertService {
                 quoteVolume24h += closed.get(i).getQuoteVolume();
             }
 
-            double minQv = appProperties.getFourHourAlert().getMinQuoteVolume24h();
-            double minWinChgPct = appProperties.getFourHourAlert().getMinWindowChangePercent();
+            // 最新 4h 相对前 6 根 4h 均额的量比
+            int prevVolFrom = Math.max(0, closed.size() - 7);
+            int prevVolCount = (closed.size() - 1) - prevVolFrom;
+            double prevVolAvg = 0;
+            if (prevVolCount > 0) {
+                for (int i = prevVolFrom; i < closed.size() - 1; i++) {
+                    prevVolAvg += closed.get(i).getQuoteVolume();
+                }
+                prevVolAvg /= prevVolCount;
+            }
+            double lastBarVolRatio = prevVolAvg > 0 ? lastBarVol / prevVolAvg : 1.0;
+
+            // 最新 4h 收盘位置 (过滤冲高回落长上影; 若高低价未填充则不拦截)
+            double lastRange = last.getHighPrice() - last.getLowPrice();
+            double lastClosePos = lastRange > 0 ? (price - last.getLowPrice()) / lastRange : 1.0;
+
+            double excessOverBtc = Double.isFinite(btcWindowChange) ? windowChange - btcWindowChange : windowChange;
+
+            var alertCfg = appProperties.getFourHourAlert();
+            double minQv = alertCfg.getMinQuoteVolume24h();
+            double minWinChgPct = alertCfg.getMinWindowChangePercent();
+            double minVolRatio = alertCfg.getMinLastBarVolumeRatio();
+            double minClosePos = alertCfg.getMinLastBarClosePosition();
+            double minExcessPct = alertCfg.getMinExcessOverBtcPercent();
             if (minQv > 0 && quoteVolume24h < minQv) continue;
             double effectiveChange = first.getOpenPrice() > 0 ? windowChange : lastBarChange;
             if (minWinChgPct > 0 && effectiveChange * 100 < minWinChgPct) continue;
+            if (minVolRatio > 0 && prevVolCount > 0 && lastBarVolRatio < minVolRatio) continue;
+            if (minClosePos > 0 && lastClosePos < minClosePos) continue;
+            if (minExcessPct > 0 && Double.isFinite(btcWindowChange)
+                    && excessOverBtc * 100 < minExcessPct) continue;
 
             if (windowEnd > maxWindowEnd) {
                 maxWindowEnd = windowEnd;
                 maxWindowStart = windowStart;
             }
+
+            String confluence = buildConfluenceTag(symbol, spikeSyms, flagSyms, pullbackSyms,
+                    retailShortSyms, workflowConfluenceService);
 
             matches.add(new Match(
                     symbol,
@@ -281,10 +359,14 @@ public class FourHourRiseAlertService {
                     windowStart,
                     windowEnd,
                     lastBarVol,
-                    quoteVolume24h));
+                    quoteVolume24h,
+                    excessOverBtc,
+                    lastBarVolRatio,
+                    confluence));
         }
 
-        matches.sort(Comparator.comparingDouble(Match::windowChangePercent).reversed()
+        matches.sort(Comparator.comparingInt((Match m) -> m.confluenceTag().isEmpty() ? 1 : 0)
+                .thenComparing(Comparator.comparingDouble(Match::windowChangePercent).reversed())
                 .thenComparing(Comparator.comparingDouble(Match::quoteVolume24h).reversed())
                 .thenComparing(Match::symbol));
 
@@ -428,8 +510,10 @@ public class FourHourRiseAlertService {
           .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">币种</th>")
           .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">现价</th>")
           .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">").append(r.periods()).append("根4h累计涨幅</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">相对BTC超额</th>")
           .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">前一根4h</th>")
           .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">最新4h</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">最新4h量比</th>")
           .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">实际连阳</th>")
           .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">最新4h成交额</th>")
           .append("<th style=\"padding:6px 8px;border:1px solid #e5e7eb;\">24h成交额</th>")
@@ -437,17 +521,24 @@ public class FourHourRiseAlertService {
 
         int idx = 1;
         for (Match m : r.matches()) {
+            String badge = (m.confluenceTag() != null && !m.confluenceTag().isEmpty())
+                    ? " <span style=\"color:#dc2626;font-size:11px;\">[" + escapeHtml(m.confluenceTag()) + "]</span>"
+                    : "";
             sb.append("<tr>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">").append(idx++).append("</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;font-weight:bold;\">")
-              .append(escapeHtml(m.symbol())).append("</td>")
+              .append(escapeHtml(m.symbol())).append(badge).append("</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">").append(plainPrice(m.price())).append("</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;color:#16a34a;font-weight:bold;\">")
               .append(formatPct(m.windowChangePercent())).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">")
+              .append(formatPct(m.excessOverBtcPercent())).append("</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;color:#16a34a;\">")
               .append(formatPct(m.prevBarChangePercent())).append("</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;color:#16a34a;\">")
               .append(formatPct(m.lastBarChangePercent())).append("</td>")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">")
+              .append(String.format("%.1fx", m.lastBarVolumeRatio())).append("</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">")
               .append(m.streak()).append("根 (").append(formatPct(m.streakChangePercent())).append(")</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">")
@@ -458,6 +549,36 @@ public class FourHourRiseAlertService {
         }
         sb.append("</tbody></table></div>");
         return sb.toString();
+    }
+
+    private static double computeBtcWindowChange(List<KlineData> btcAll, int n, long startedAt) {
+        if (btcAll == null || btcAll.isEmpty()) return Double.NaN;
+        List<KlineData> closed = new ArrayList<>();
+        for (KlineData k : btcAll) {
+            if (k.getCloseTime() < startedAt) closed.add(k);
+        }
+        if (closed.size() < n) return Double.NaN;
+        KlineData last = closed.get(closed.size() - 1);
+        if (startedAt - last.getCloseTime() > KLINE_STALE_MS) return Double.NaN;
+        KlineData first = closed.get(closed.size() - n);
+        if (first.getOpenPrice() <= 0) return Double.NaN;
+        return safeChange(first.getOpenPrice(), last.getClosePrice());
+    }
+
+    private static String buildConfluenceTag(String symbol, Set<String> spikes, Set<String> flags,
+                                             Set<String> pullbacks, Set<String> retailShorts,
+                                             WorkflowConfluenceService confluenceService) {
+        java.util.LinkedHashSet<String> tags = new java.util.LinkedHashSet<>();
+        if (confluenceService != null) {
+            tags.addAll(confluenceService.getLatentSources(symbol));
+        } else if (retailShorts.contains(symbol)) {
+            tags.add("空头拥挤");
+        }
+        if (spikes.contains(symbol)) tags.add("放量突破");
+        if (flags.contains(symbol)) tags.add("高位旗形");
+        if (pullbacks.contains(symbol)) tags.add("突破回踩");
+        if (tags.isEmpty()) return "";
+        return "🔥共振:" + String.join("+", tags);
     }
 
     private static double safeChange(double open, double close) {

@@ -73,9 +73,13 @@ public class EmailNotificationService {
     }
 
     public SendOutcome sendFourHourRiseEmail(String subject, String htmlBody) {
+        return sendHtmlEmail(subject, htmlBody, "4h rise alert");
+    }
+
+    public SendOutcome sendHtmlEmail(String subject, String htmlBody, String scene) {
         if (!isConfigured()) {
             String reason = missingConfigReason();
-            log.warn("Skip sending 4h rise alert email: {}", reason);
+            log.warn("Skip sending {} email: {}", scene, reason);
             return new SendOutcome(false, reason);
         }
         JavaMailSender sender = mailSenderProvider.getIfAvailable();
@@ -90,11 +94,11 @@ public class EmailNotificationService {
             helper.setText(htmlBody, true);
             sender.send(mimeMessage);
             String msg = String.format("已发送至 %d 个收件人 (%s)", recipients.length, String.join(",", recipients));
-            log.info("4h rise alert email sent: subject='{}', {}", subject, msg);
+            log.info("{} email sent: subject='{}', {}", scene, subject, msg);
             return new SendOutcome(true, msg);
         } catch (Exception e) {
             String err = "发送失败: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
-            log.error("Failed to send 4h rise alert email", e);
+            log.error("Failed to send {} email", scene, e);
             return new SendOutcome(false, err);
         }
     }

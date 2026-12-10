@@ -5,15 +5,18 @@ import com.ba.analyzer.model.KlineData;
 import com.ba.analyzer.model.LongShortRatioData;
 import com.ba.analyzer.model.OpenInterestData;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -132,6 +135,7 @@ public class SetupScanService {
     private final DataFetchService dataFetchService;
     private final SymbolService symbolService;
     private final AppProperties props;
+    private final WorkflowConfluenceService workflowConfluenceService;
     private final long lockWaitMs;
     private final java.util.function.LongSupplier clock;
 
@@ -142,16 +146,26 @@ public class SetupScanService {
 
     @Autowired
     public SetupScanService(DataFetchService dataFetchService, SymbolService symbolService,
-                            AppProperties props) {
-        this(dataFetchService, symbolService, props, DEFAULT_LOCK_WAIT_MS, System::currentTimeMillis);
+                            AppProperties props,
+                            ObjectProvider<WorkflowConfluenceService> workflowConfluenceProvider) {
+        this(dataFetchService, symbolService, props,
+                workflowConfluenceProvider == null ? null : workflowConfluenceProvider.getIfAvailable(),
+                DEFAULT_LOCK_WAIT_MS, System::currentTimeMillis);
     }
 
-    /** 供测试注入锁等待时长与时钟（生产用上面的三参构造器）。 */
+    /** 供测试注入锁等待时长与时钟（生产用上面的四参构造器）。 */
     SetupScanService(DataFetchService dataFetchService, SymbolService symbolService,
                      AppProperties props, long lockWaitMs, java.util.function.LongSupplier clock) {
+        this(dataFetchService, symbolService, props, null, lockWaitMs, clock);
+    }
+
+    SetupScanService(DataFetchService dataFetchService, SymbolService symbolService,
+                     AppProperties props, WorkflowConfluenceService workflowConfluenceService,
+                     long lockWaitMs, java.util.function.LongSupplier clock) {
         this.dataFetchService = dataFetchService;
         this.symbolService = symbolService;
         this.props = props;
+        this.workflowConfluenceService = workflowConfluenceService;
         this.lockWaitMs = lockWaitMs;
         this.clock = clock;
     }
@@ -210,6 +224,22 @@ public class SetupScanService {
         }
     }
 
+    /**
+     * 读取指定类型当前内存缓存中的命中币种集合（纯内存 O(1) 读取，不触发扫描、不取锁，供跨策略共振打标使用）。
+     * 缓存过期（超过 2 小时）或未扫描过时返回空集合。
+     */
+    public Set<String> getCachedMatchedSymbols(String type) {
+        if (type == null || type.isBlank()) return Set.of();
+        ScanResult cached = slots.get(type);
+        if (cached == null || cached.matches().isEmpty()) return Set.of();
+        if (clock.getAsLong() - cached.scannedAt() > 2 * CACHE_MAX_AGE_MS) return Set.of();
+        Set<String> set = new HashSet<>(cached.matches().size() * 2);
+        for (SetupMatch m : cached.matches()) {
+            set.add(m.symbol());
+        }
+        return set;
+    }
+
     // ======================== 扫描主体 ========================
 
     private Map<String, ScanResult> doScanAll() {
@@ -244,6 +274,15 @@ public class SetupScanService {
         List<SetupMatch> pullbacks = new ArrayList<>();
         List<SetupMatch> retails = new ArrayList<>();
 
+        double btc1hChg = Double.NaN;
+        List<KlineData> btcH1 = closedOnly(h1Raw.get("BTCUSDT"), startedAt);
+        if (!btcH1.isEmpty()) {
+            KlineData btcLast = btcH1.get(btcH1.size() - 1);
+            if (btcLast.getOpenPrice() > 0 && startedAt - btcLast.getCloseTime() <= KLINE_STALE_MS) {
+                btc1hChg = btcLast.getClosePrice() / btcLast.getOpenPrice() - 1;
+            }
+        }
+
         for (Map.Entry<String, List<KlineData>> entry : h1Raw.entrySet()) {
             String symbol = entry.getKey();
             List<KlineData> h1 = closedOnly(entry.getValue(), startedAt);
@@ -256,7 +295,7 @@ public class SetupScanService {
             Ctx ctx = new Ctx(symbol, h1, closedOnly(d1Raw.get(symbol), startedAt),
                     orEmpty(oiRaw.get(symbol)), orEmpty(retailRaw.get(symbol)),
                     orEmpty(topRaw.get(symbol)), funding.getOrDefault(symbol, 0.0),
-                    qv24, startedAt);
+                    qv24, startedAt, btc1hChg);
             try {
                 addIfPresent(spikes, detectVolumeSpike(ctx, cfg.getVolumeSpike()));
                 addIfPresent(flags, detectFlagBreakout(ctx, cfg.getFlagBreakout()));
@@ -267,12 +306,29 @@ public class SetupScanService {
             }
         }
 
-        spikes.sort(Comparator.comparingDouble(SetupMatch::volumeRatio).reversed()
+        // 跨捕捉器 + 日线潜伏池共振打标: 同时命中日线潜伏池(底部吸筹/持仓背离)或散户空头拥挤的启动信号置顶标红
+        Set<String> crowdedShorts = new HashSet<>(retails.size() * 2);
+        for (SetupMatch r : retails) crowdedShorts.add(r.symbol());
+        if (workflowConfluenceService != null) {
+            workflowConfluenceService.recordRetailShortSymbols(crowdedShorts);
+        }
+        spikes = tagConfluence(spikes, crowdedShorts, workflowConfluenceService);
+        flags = tagConfluence(flags, crowdedShorts, workflowConfluenceService);
+        pullbacks = tagConfluence(pullbacks, crowdedShorts, workflowConfluenceService);
+
+        Comparator<SetupMatch> confluenceFirst = Comparator.comparingInt(
+                m -> m.note() != null && m.note().startsWith("[🔥") ? 0 : 1);
+
+        spikes.sort(confluenceFirst
+                .thenComparing(Comparator.comparingDouble(SetupMatch::volumeRatio).reversed())
                 .thenComparing(Comparator.comparingDouble(SetupMatch::changePercent).reversed()));
-        flags.sort(Comparator.comparingDouble(SetupMatch::riskReward).reversed()
+        flags.sort(confluenceFirst
+                .thenComparing(Comparator.comparingDouble(SetupMatch::riskReward).reversed())
                 .thenComparing(Comparator.comparingDouble(SetupMatch::priorGainPercent).reversed()));
-        pullbacks.sort(Comparator.comparingDouble(SetupMatch::riskReward).reversed());
-        retails.sort(Comparator.comparingDouble(SetupMatch::retailRatio));
+        pullbacks.sort(confluenceFirst
+                .thenComparing(Comparator.comparingDouble(SetupMatch::riskReward).reversed()));
+        retails.sort(Comparator.comparingInt((SetupMatch m) -> (m.fundingRate() < 0 && m.oiChange24h() > 0) ? 0 : 1)
+                .thenComparingDouble(SetupMatch::retailRatio));
 
         Map<String, ScanResult> results = new LinkedHashMap<>();
         results.put(TYPE_VOLUME_SPIKE, result(startedAt, TYPE_VOLUME_SPIKE, symbols.size(), spikes));
@@ -320,6 +376,14 @@ public class SetupScanService {
         double mult = trig.getQuoteVolume() / avg;
         if (mult < cfg.getMinVolumeMultiple()) return null;
 
+        // 主动买盘占比校验（有 taker_buy_quote 数据时过滤对倒/冲高出货假放量）
+        double takerBuy = parseDoubleSafe(trig.getTakerBuyQuoteAssetVolume());
+        double takerRatio = (takerBuy > 0 && trig.getQuoteVolume() > 0 && takerBuy <= trig.getQuoteVolume())
+                ? takerBuy / trig.getQuoteVolume() : Double.NaN;
+        if (Double.isFinite(takerRatio) && cfg.getMinTakerBuyRatio() > 0 && takerRatio < cfg.getMinTakerBuyRatio()) {
+            return null;
+        }
+
         List<KlineData> d = c.d1();
         if (d.size() < cfg.getBreakoutDays()) return null;
         int from = d.size() - cfg.getBreakoutDays();
@@ -333,6 +397,12 @@ public class SetupScanService {
         if (cfg.isRequireBreakout() && !(close > hi)) return null;
         if (hi <= 0 || lo <= 0 || lo >= hi) return null;
 
+        // 首次突破校验: 触发根开盘价不应早已大幅远离 20 日高，避免把加速末端当成点火第一根
+        if (cfg.isRequireBreakout() && cfg.getMaxDistanceAboveBreakoutPercent() > 0
+                && trig.getOpenPrice() > hi * (1.0 + cfg.getMaxDistanceAboveBreakoutPercent() / 100.0)) {
+            return null;
+        }
+
         double stop = trig.getLowPrice();
         double boxHeight = hi - lo;
         double barMove = Math.max(close - trig.getOpenPrice(), 0);
@@ -340,14 +410,20 @@ public class SetupScanService {
         double target = Math.max(hi + boxHeight, close + Math.max(boxHeight, barMove * 0.5));
         double rr = riskReward(close, stop, target);
 
+        double oiChgRaw = oiChange24h(c.oi(), OI_TOLERANCE_MS);
+        double oiChg = Double.isFinite(oiChgRaw) ? oiChgRaw : 0.0;
+        String oiNote = Double.isFinite(oiChgRaw) ? String.format(Locale.ROOT, " · OI24h %+.1f%%", oiChgRaw * 100) : "";
+        String takerNote = Double.isFinite(takerRatio) ? String.format(Locale.ROOT, " · 买盘 %.0f%%", takerRatio * 100) : "";
+        String btcNote = (Double.isFinite(c.btc1hChange()) && c.btc1hChange() <= -0.005)
+                ? " · 逆势抗跌" : "";
         String chaseWarn = change >= 0.25 ? " · 追高谨慎" : "";
         String note = String.format(Locale.ROOT,
-                "1h %+.1f%% · 量 %.0fx · %s %.4f%s",
+                "1h %+.1f%% · 量 %.0fx · %s %.4f%s%s%s%s",
                 change * 100, mult,
                 close > hi ? "破 " + cfg.getBreakoutDays() + " 日高" : "20 日高",
-                hi, chaseWarn);
+                hi, oiNote, takerNote, btcNote, chaseWarn);
         return new SetupMatch(c.symbol(), close, change, 0, mult, 0, hi, stop, target, rr,
-                0, 0, 0, c.funding(), c.quoteVolume24h(), trig.getCloseTime(), 1, note);
+                oiChg, 0, 0, c.funding(), c.quoteVolume24h(), trig.getCloseTime(), 1, note);
     }
 
     // ======================== 捕捉器 2: 高位旗形 ========================
@@ -376,22 +452,48 @@ public class SetupScanService {
         double mult = trig.getQuoteVolume() / avg;
         if (mult < cfg.getMinBreakoutVolumeMultiple()) return null;
 
+        // 旗形缩量整理校验: 旗形均量应显著低于旗杆拉升期均量
+        if (cfg.getMaxFlagToPoleVolumeRatio() > 0) {
+            int poleStart = Math.max(0, flagStart - cfg.getFlagBars());
+            double poleAvg = avgQuoteVolume(h, poleStart, flagStart);
+            if (poleAvg > 0 && avg > poleAvg * cfg.getMaxFlagToPoleVolumeRatio()) return null;
+        }
+
         List<KlineData> d = c.d1();
         if (d.size() < cfg.getPriorGainDays() + 1) return null;
         int baseIdx = d.size() - 1 - cfg.getPriorGainDays();
-        double base = d.get(baseIdx).getClosePrice();
-        if (base <= 0) return null;
-        double priorGain = trig.getClosePrice() / base - 1;
+
+        // 找近 priorGainDays 天内的波段最高点及高点之前的波段最低收盘价，避免固定看 30 天前单日收盘漏掉中途挖坑后暴涨的标的
+        double peakHigh = flagHigh;
+        int dPeakIdx = d.size() - 1;
+        double dMaxHigh = Double.NEGATIVE_INFINITY;
+        for (int i = baseIdx; i < d.size(); i++) {
+            double dh = d.get(i).getHighPrice();
+            if (dh >= dMaxHigh) {
+                dMaxHigh = dh;
+                dPeakIdx = i;
+            }
+            peakHigh = Math.max(peakHigh, dh);
+        }
+        boolean h1ExceededDaily = false;
+        for (int i = 0; i < last; i++) {
+            if (h.get(i).getHighPrice() > peakHigh) {
+                peakHigh = h.get(i).getHighPrice();
+                h1ExceededDaily = true;
+            }
+        }
+        int lowSearchEnd = h1ExceededDaily ? d.size() - 1 : dPeakIdx;
+        double swingLow = Double.POSITIVE_INFINITY;
+        for (int i = baseIdx; i <= lowSearchEnd; i++) {
+            double dc = d.get(i).getClosePrice();
+            if (dc > 0 && dc < swingLow) swingLow = dc;
+        }
+        if (!Double.isFinite(swingLow) || swingLow <= 0) return null;
+
+        double priorGain = trig.getClosePrice() / swingLow - 1;
         if (priorGain < cfg.getMinPriorGainPercent() / 100) return null;
 
         // 校验旗形确实挂在波段高位，排除暴跌腰斩后在半山腰横盘的下跌中继
-        double peakHigh = flagHigh;
-        for (int i = baseIdx; i < d.size(); i++) {
-            peakHigh = Math.max(peakHigh, d.get(i).getHighPrice());
-        }
-        for (int i = 0; i < last; i++) {
-            peakHigh = Math.max(peakHigh, h.get(i).getHighPrice());
-        }
         if (cfg.getMaxPullbackFromPeakPercent() > 0 && peakHigh > 0) {
             double pullbackFromPeak = (peakHigh - flagLow) / peakHigh;
             if (pullbackFromPeak > cfg.getMaxPullbackFromPeakPercent() / 100.0) return null;
@@ -402,7 +504,7 @@ public class SetupScanService {
         double rr = riskReward(trig.getClosePrice(), stop, target);
 
         String note = String.format(Locale.ROOT,
-                "30 日 %+.0f%% · 旗形 %dh 振幅 %.1f%% · 破 %.4f · 量 %.1fx",
+                "波段 %+.0f%% · 旗形 %dh 振幅 %.1f%% · 破 %.4f · 量 %.1fx",
                 priorGain * 100, cfg.getFlagBars(), range * 100, flagHigh, mult);
         return new SetupMatch(c.symbol(), trig.getClosePrice(), trig.getClosePrice() / trig.getOpenPrice() - 1,
                 priorGain, mult, range, flagHigh, stop, target, rr,
@@ -416,30 +518,54 @@ public class SetupScanService {
         int last = h.size() - 1;
         if (last < cfg.getSpikeLookbackBars() + 1) return null;
 
-        // 1) 在最近 lookback 根里找最近一次脉冲（不含触发根本身）
+        // 1) 在最近 lookback 根里找最近一次脉冲（支持 1~maxSpikeBars 根连续 1h 阳线合并脉冲）
         int from = Math.max(25, last - cfg.getSpikeLookbackBars());
-        int spikeIdx = -1;
-        for (int i = last - 1; i >= from; i--) {
-            KlineData b = h.get(i);
-            if (b.getOpenPrice() <= 0) continue;
-            if ((b.getClosePrice() / b.getOpenPrice() - 1) * 100 < cfg.getMinSpikeChangePercent()) continue;
-            double avg = avgQuoteVolume(h, Math.max(0, i - 24), i);
-            if (avg <= 0) continue;
-            if (b.getQuoteVolume() / avg < cfg.getMinSpikeVolumeMultiple()) continue;
-            spikeIdx = i;
-            break;
+        int maxBars = Math.max(1, cfg.getMaxSpikeBars());
+        int spikeStartIdx = -1;
+        int spikeEndIdx = -1;
+        double spikePeakVol = 0;
+        for (int endIdx = last - 1; endIdx >= from; endIdx--) {
+            for (int len = 1; len <= maxBars; len++) {
+                int startIdx = endIdx - len + 1;
+                if (startIdx < 25) break;
+                boolean validRun = true;
+                double maxVolInRun = 0;
+                for (int j = startIdx; j <= endIdx; j++) {
+                    KlineData b = h.get(j);
+                    if (b.getOpenPrice() <= 0 || b.getClosePrice() <= b.getOpenPrice()) {
+                        validRun = false;
+                        break;
+                    }
+                    maxVolInRun = Math.max(maxVolInRun, b.getQuoteVolume());
+                }
+                if (!validRun) break;
+                double baseOpen = h.get(startIdx).getOpenPrice();
+                double endClose = h.get(endIdx).getClosePrice();
+                if ((endClose / baseOpen - 1) * 100 < cfg.getMinSpikeChangePercent()) continue;
+                double avg = avgQuoteVolume(h, Math.max(0, startIdx - 24), startIdx);
+                if (avg <= 0) continue;
+                double runAvgVol = avgQuoteVolume(h, startIdx, endIdx + 1);
+                if (runAvgVol / avg < cfg.getMinSpikeVolumeMultiple()) continue;
+                spikeStartIdx = startIdx;
+                spikeEndIdx = endIdx;
+                spikePeakVol = maxVolInRun;
+                break;
+            }
+            if (spikeStartIdx >= 0) break;
         }
-        if (spikeIdx < 0) return null;
+        if (spikeStartIdx < 0) return null;
 
-        KlineData spike = h.get(spikeIdx);
-        double spikeLow = spike.getLowPrice();
-        double preSpikeClose = h.get(spikeIdx - 1).getClosePrice();
-        if (spikeLow <= 0 || preSpikeClose <= 0) return null;
+        double spikeLow = Double.POSITIVE_INFINITY;
+        for (int i = spikeStartIdx; i <= spikeEndIdx; i++) {
+            spikeLow = Math.min(spikeLow, h.get(i).getLowPrice());
+        }
+        double preSpikeClose = h.get(spikeStartIdx - 1).getClosePrice();
+        if (!Double.isFinite(spikeLow) || spikeLow <= 0 || preSpikeClose <= 0) return null;
 
         // 取脉冲起点至确认根之前的完整主升波段最高点（兼容连续多根 1h 拉升后的见顶回踩）
-        double waveHigh = spike.getHighPrice();
-        int peakIdx = spikeIdx;
-        for (int i = spikeIdx; i < last; i++) {
+        double waveHigh = h.get(spikeStartIdx).getHighPrice();
+        int peakIdx = spikeStartIdx;
+        for (int i = spikeStartIdx; i < last; i++) {
             if (h.get(i).getHighPrice() > waveHigh) {
                 waveHigh = h.get(i).getHighPrice();
                 peakIdx = i;
@@ -448,7 +574,7 @@ public class SetupScanService {
         if (waveHigh <= spikeLow || peakIdx >= last - 1) return null;
 
         // 2) 回踩深度 38.2%~78.6%（按波段最高点之后测算），且脉冲后全程不破启动前收盘
-        for (int i = spikeIdx + 1; i <= last; i++) {
+        for (int i = spikeEndIdx + 1; i <= last; i++) {
             if (h.get(i).getLowPrice() < preSpikeClose * 0.99) return null;
         }
         double pullbackLow = Double.POSITIVE_INFINITY;
@@ -461,14 +587,18 @@ public class SetupScanService {
 
         // 3) 回踩段缩量（波段见顶后至触发根之前）
         double pullbackAvg = avgQuoteVolume(h, peakIdx + 1, last);
-        if (pullbackAvg > 0 && pullbackAvg > spike.getQuoteVolume() * cfg.getMaxPullbackVolumeRatio()) {
+        if (pullbackAvg > 0 && spikePeakVol > 0 && pullbackAvg > spikePeakVol * cfg.getMaxPullbackVolumeRatio()) {
             return null;
         }
 
-        // 4) 确认根：收阳 + 站上上一根高点 + 量能不低于回踩段均量
+        // 4) 确认根：收阳 + 站上上一根高点 + 实体收在上半区(防长上影) + 量能不低于回踩段均量
         KlineData trig = h.get(last);
         if (trig.getClosePrice() <= trig.getOpenPrice()) return null;
         if (trig.getClosePrice() <= h.get(last - 1).getHighPrice()) return null;
+        double trigRange = trig.getHighPrice() - trig.getLowPrice();
+        double trigClosePos = trigRange > 0 ? (trig.getClosePrice() - trig.getLowPrice()) / trigRange : 1.0;
+        if (cfg.getMinConfirmClosePosition() > 0 && trigClosePos < cfg.getMinConfirmClosePosition()) return null;
+
         // 用「回踩段」而不是「最近 6 根」做基准：脉冲根的量会把基准拉高，导致真正确认时反而量比不足
         double prevAvg = avgQuoteVolume(h, Math.max(peakIdx + 1, last - 6), last);
         if (prevAvg > 0 && trig.getQuoteVolume() < prevAvg * cfg.getMinConfirmVolumeRatio()) return null;
@@ -478,18 +608,19 @@ public class SetupScanService {
                 ? waveHigh
                 : trig.getClosePrice() + (waveHigh - pullbackLow);
         double rr = riskReward(trig.getClosePrice(), stop, target);
+        if (cfg.getMinRiskReward() > 0 && rr < cfg.getMinRiskReward()) return null;
 
         String note = String.format(Locale.ROOT,
                 "脉冲 %+.0f%% · 回踩 %.1f%% · 确认 %+.1f%% · 缩量 %.0f%%",
                 (waveHigh / preSpikeClose - 1) * 100,
                 retrace * 100,
                 (trig.getClosePrice() / trig.getOpenPrice() - 1) * 100,
-                spike.getQuoteVolume() > 0 ? pullbackAvg / spike.getQuoteVolume() * 100 : 0);
+                spikePeakVol > 0 ? pullbackAvg / spikePeakVol * 100 : 0);
         return new SetupMatch(c.symbol(), trig.getClosePrice(),
                 trig.getClosePrice() / trig.getOpenPrice() - 1,
                 0, trig.getQuoteVolume() / Math.max(prevAvg, 1e-9), retrace,
                 waveHigh, stop, target, rr,
-                0, 0, 0, c.funding(), c.quoteVolume24h(), trig.getCloseTime(), last - spikeIdx, note);
+                0, 0, 0, c.funding(), c.quoteVolume24h(), trig.getCloseTime(), last - spikeStartIdx, note);
     }
 
     // ======================== 捕捉器 4: 散户空头拥挤 ========================
@@ -512,7 +643,9 @@ public class SetupScanService {
         double topPrev = c.top().get(idx).getRatioValue();
         if (!(topRatio > topPrev)) return null;
 
+        // 修复原 OI 缺失返回 0 导致静默放行的漏洞: OI 数据不足时直接跳过
         double oiChg = oiChange24h(c.oi(), OI_TOLERANCE_MS);
+        if (!Double.isFinite(oiChg)) return null;
         if (oiChg * 100 < cfg.getMinOiChange24hPercent()) return null;
 
         List<KlineData> h = c.h1();
@@ -549,7 +682,32 @@ public class SetupScanService {
     private record Ctx(String symbol, List<KlineData> h1, List<KlineData> d1,
                        List<OpenInterestData> oi, List<LongShortRatioData> retail,
                        List<LongShortRatioData> top, double funding,
-                       double quoteVolume24h, long now) {
+                       double quoteVolume24h, long now, double btc1hChange) {
+    }
+
+    private static List<SetupMatch> tagConfluence(List<SetupMatch> list, Set<String> crowdedShorts,
+                                                  WorkflowConfluenceService confluenceService) {
+        if (list.isEmpty()) return list;
+        if (crowdedShorts.isEmpty() && confluenceService == null) return list;
+        List<SetupMatch> out = new ArrayList<>(list.size());
+        for (SetupMatch m : list) {
+            String tag = "";
+            if (confluenceService != null) {
+                tag = confluenceService.formatLatentConfluenceTag(m.symbol());
+            } else if (crowdedShorts.contains(m.symbol())) {
+                tag = "🔥共振:空头拥挤";
+            }
+            if (!tag.isEmpty()) {
+                out.add(new SetupMatch(m.symbol(), m.price(), m.changePercent(), m.priorGainPercent(),
+                        m.volumeRatio(), m.rangePercent(), m.breakoutPrice(), m.stopPrice(), m.targetPrice(),
+                        m.riskReward(), m.oiChange24h(), m.retailRatio(), m.topPositionRatio(),
+                        m.fundingRate(), m.quoteVolume24h(), m.triggerTime(), m.windowBars(),
+                        "[" + tag + "] " + m.note()));
+            } else {
+                out.add(m);
+            }
+        }
+        return out;
     }
 
     /** 目标/止损/现价三者构成的盈亏比；任一无效返回 0。 */
@@ -587,9 +745,9 @@ public class SetupScanService {
         return sum / (to - from);
     }
 
-    /** OI 24h 变化（币本位），端点缺失返回 0。 */
+    /** OI 24h 变化（币本位），端点缺失返回 NaN。 */
     static double oiChange24h(List<OpenInterestData> oi, long tolerance) {
-        if (oi == null || oi.size() < 2) return 0;
+        if (oi == null || oi.size() < 2) return Double.NaN;
         OpenInterestData end = oi.get(oi.size() - 1);
         long target = end.getTimestamp() - DAY_MS;
         OpenInterestData start = null;
@@ -601,10 +759,19 @@ public class SetupScanService {
                 start = o;
             }
         }
-        if (start == null) return 0;
+        if (start == null) return Double.NaN;
         double s = parseOi(start);
         double e = parseOi(end);
-        return s > 0 ? e / s - 1 : 0;
+        return s > 0 ? e / s - 1 : Double.NaN;
+    }
+
+    private static double parseDoubleSafe(String s) {
+        if (s == null || s.isBlank()) return 0;
+        try {
+            return Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private static double parseOi(OpenInterestData oi) {

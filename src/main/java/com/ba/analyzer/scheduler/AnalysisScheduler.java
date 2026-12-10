@@ -4,11 +4,15 @@ import com.ba.analyzer.analysis.Analyzer;
 import com.ba.analyzer.model.AnalysisReport;
 import com.ba.analyzer.report.ReportWriter;
 import com.ba.analyzer.service.SymbolService;
+import com.ba.analyzer.service.WorkflowConfluenceService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -34,19 +38,37 @@ public class AnalysisScheduler {
     private final ReportWriter reportWriter;
     private final List<Analyzer> analyzers;
     private final ExecutorService asyncExecutor;
+    private final WorkflowConfluenceService workflowConfluenceService;
 
     private final Map<String, AnalysisReport> latestReports = new ConcurrentHashMap<>();
     private final Set<String> runningAnalyzers = ConcurrentHashMap.newKeySet();
 
     private volatile List<String> cachedSymbols = List.of();
 
+    @Autowired
     public AnalysisScheduler(SymbolService symbolService, ReportWriter reportWriter,
                              List<Analyzer> analyzers,
-                             @Qualifier("asyncAnalysisExecutor") ExecutorService asyncExecutor) {
+                             @Qualifier("asyncAnalysisExecutor") ExecutorService asyncExecutor,
+                             ObjectProvider<WorkflowConfluenceService> workflowConfluenceProvider) {
+        this(symbolService, reportWriter, analyzers, asyncExecutor,
+                workflowConfluenceProvider == null ? null : workflowConfluenceProvider.getIfAvailable());
+    }
+
+    public AnalysisScheduler(SymbolService symbolService, ReportWriter reportWriter,
+                             List<Analyzer> analyzers,
+                             ExecutorService asyncExecutor) {
+        this(symbolService, reportWriter, analyzers, asyncExecutor, (WorkflowConfluenceService) null);
+    }
+
+    AnalysisScheduler(SymbolService symbolService, ReportWriter reportWriter,
+                      List<Analyzer> analyzers,
+                      ExecutorService asyncExecutor,
+                      WorkflowConfluenceService workflowConfluenceService) {
         this.symbolService = symbolService;
         this.reportWriter = reportWriter;
         this.analyzers = analyzers;
         this.asyncExecutor = asyncExecutor;
+        this.workflowConfluenceService = workflowConfluenceService;
     }
 
     @Scheduled(cron = "${binance.schedule.daily-analysis}")
@@ -71,6 +93,7 @@ public class AnalysisScheduler {
         }
         log.info("=== Scheduled: Running {} analysis ({} analyzers) ===", batchName, enabled.size());
         List<String> symbols = getSymbols();
+        Map<String, AnalysisReport> batchReports = new LinkedHashMap<>();
         for (Analyzer analyzer : enabled) {
             String name = analyzer.getName();
             if (!runningAnalyzers.add(name)) {
@@ -82,11 +105,22 @@ public class AnalysisScheduler {
                 AnalysisReport report = analyzer.analyze(symbols);
                 reportWriter.writeReport(report);
                 latestReports.put(report.getAnalysisType(), report);
+                batchReports.put(report.getAnalysisType(), report);
+                if (workflowConfluenceService != null) {
+                    workflowConfluenceService.recordDailyReport(report);
+                }
                 log.info("Analyzer {} completed: {} matched", name, report.getMatchedCount());
             } catch (Exception e) {
                 log.error("Analyzer {} failed", name, e);
             } finally {
                 runningAnalyzers.remove(name);
+            }
+        }
+        if (!intraday && workflowConfluenceService != null && !batchReports.isEmpty()) {
+            try {
+                workflowConfluenceService.sendDailyMorningDigest(batchReports);
+            } catch (Exception e) {
+                log.error("Failed to send daily morning digest email", e);
             }
         }
     }
@@ -113,6 +147,9 @@ public class AnalysisScheduler {
                     AnalysisReport report = analyzer.analyze(symbols);
                     reportWriter.writeReport(report);
                     latestReports.put(report.getAnalysisType(), report);
+                    if (workflowConfluenceService != null) {
+                        workflowConfluenceService.recordDailyReport(report);
+                    }
                     log.info("Async run completed: {}, matched: {}", name, report.getMatchedCount());
                 } catch (Exception e) {
                     log.error("Async run failed: {}", name, e);

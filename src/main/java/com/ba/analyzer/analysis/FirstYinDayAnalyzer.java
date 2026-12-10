@@ -58,6 +58,9 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
         s.put("maxStopLossPct", Analyzer.param("double", "入场到止损距离上限%, 超出不输出(0=不限)", c.getMaxStopLossPct()));
         s.put("minScore", Analyzer.param("int", "见顶强度分最低分(0-100, 0=不过滤)", c.getMinScore()));
         s.put("minFundingRate", Analyzer.param("double", "最低允许资金费率(如-0.001=-0.1%, 低于此值防逼空不做空)", c.getMinFundingRate()));
+        s.put("minLiquidityUsdt", Analyzer.param("double", "20日均成交额下限(USDT, 0=不过滤)", c.getMinLiquidityUsdt()));
+        s.put("minRiskReward", Analyzer.param("double", "最低盈亏比过滤(0=不过滤)", c.getMinRiskReward()));
+        s.put("retraceTakeProfitRatio", Analyzer.param("double", "前波涨幅动态止盈回吐比例(如0.382, 0=关闭)", c.getRetraceTakeProfitRatio()));
         return s;
     }
 
@@ -88,7 +91,10 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
                 "stopBufferPct", cfg.getStopBufferPct(),
                 "maxStopLossPct", cfg.getMaxStopLossPct(),
                 "minScore", cfg.getMinScore(),
-                "minFundingRate", cfg.getMinFundingRate());
+                "minFundingRate", cfg.getMinFundingRate(),
+                "minLiquidityUsdt", cfg.getMinLiquidityUsdt(),
+                "minRiskReward", cfg.getMinRiskReward(),
+                "retraceTakeProfitRatio", cfg.getRetraceTakeProfitRatio());
     }
 
     @Override
@@ -103,7 +109,10 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
                 "stopBufferPct", getDoubleParam(requestParams, "stopBufferPct", cfg.getStopBufferPct()),
                 "maxStopLossPct", getDoubleParam(requestParams, "maxStopLossPct", cfg.getMaxStopLossPct()),
                 "minScore", getIntParam(requestParams, "minScore", cfg.getMinScore()),
-                "minFundingRate", getDoubleParam(requestParams, "minFundingRate", cfg.getMinFundingRate()));
+                "minFundingRate", getDoubleParam(requestParams, "minFundingRate", cfg.getMinFundingRate()),
+                "minLiquidityUsdt", getDoubleParam(requestParams, "minLiquidityUsdt", cfg.getMinLiquidityUsdt()),
+                "minRiskReward", getDoubleParam(requestParams, "minRiskReward", cfg.getMinRiskReward()),
+                "retraceTakeProfitRatio", getDoubleParam(requestParams, "retraceTakeProfitRatio", cfg.getRetraceTakeProfitRatio()));
     }
 
     @Override
@@ -142,6 +151,9 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
         int minScore = (int) params.get("minScore");
         double minFundingRate = params.containsKey("minFundingRate")
                 ? ((Number) params.get("minFundingRate")).doubleValue() : -0.001;
+        double minLiquidityUsdt = getDoubleParam(params, "minLiquidityUsdt", 0.0);
+        double minRiskReward = getDoubleParam(params, "minRiskReward", 0.0);
+        double retraceTakeProfitRatio = getDoubleParam(params, "retraceTakeProfitRatio", 0.0);
 
         long now = System.currentTimeMillis();
         List<String> symbols = new ArrayList<>(klineMap.keySet());
@@ -173,6 +185,15 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
             // 若新交易日已过去超过 2 小时仍无当日未收盘 K 线, 说明合约已停牌/下架或断流, 不可用昨日收盘入场
             if (current == null && yin.getCloseTime() > 0 && now - yin.getCloseTime() > 2 * 3_600_000L) continue;
             if (!isBearish(yin)) continue;
+
+            // ===== 流动性过滤: 排除小成交额控盘币(首阴后极易被插针反抽拉爆空头) =====
+            if (minLiquidityUsdt > 0) {
+                int liqFrom = Math.max(0, yinIdx - 19);
+                double liqSum = 0;
+                int liqCount = yinIdx - liqFrom + 1;
+                for (int i = liqFrom; i <= yinIdx; i++) liqSum += klines.get(i).getQuoteVolume();
+                if (liqCount > 0 && liqSum / liqCount < minLiquidityUsdt) continue;
+            }
 
             // ===== 逼空风险过滤: 重度负费率 或 "负费率 + 首阴逆势增仓" 多为庄家洗盘诱空 =====
             Double fundingRate = fundingMap.get(symbol);
@@ -225,8 +246,15 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
             double stopPct = (stopPrice - entryPrice) / entryPrice * 100;
             if (stopPct <= 0) continue;
             if (maxStopLossPct > 0 && stopPct > maxStopLossPct) continue;
-            double targetPrice = entryPrice * (1 - takeProfitPct / 100);
-            double riskReward = takeProfitPct / stopPct;
+            // 动态止盈: 若开启回吐比例，按前波涨幅回吐比例与固定止盈取较大值(上限 45% 防止不切实际目标)
+            double effectiveTpPct = takeProfitPct;
+            if (retraceTakeProfitRatio > 0) {
+                double dynamicTp = Math.min(45.0, totalRise * retraceTakeProfitRatio);
+                effectiveTpPct = Math.max(takeProfitPct, dynamicTp);
+            }
+            double targetPrice = entryPrice * (1 - effectiveTpPct / 100);
+            double riskReward = effectiveTpPct / stopPct;
+            if (minRiskReward > 0 && riskReward < minRiskReward) continue;
 
             TopScore s = scoreTop(totalRise, yinDrop, upperWick, volRatio, yinOiChangePct, fundingRate);
             if (minScore > 0 && s.total < minScore) continue;
@@ -257,7 +285,7 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
                             s.total, s.riseScore, s.yinScore, s.wickScore, s.volumeScore,
                             s.structureAdjust == 0 ? "" : String.format("/结构%+d", s.structureAdjust),
                             entryPrice, nextOpen ? "次日开盘" : "首阴收盘",
-                            targetPrice, takeProfitPct, stopPrice, stopPct, riskReward))
+                            targetPrice, effectiveTpPct, stopPrice, stopPct, riskReward))
                     .build());
         }
         return matched;

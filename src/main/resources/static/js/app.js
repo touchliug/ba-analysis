@@ -1136,13 +1136,20 @@ function renderFourHourRiseTable(r) {
 
     const trs = filtered.map((m, idx) => {
         const endStr = new Date(m.windowEnd + 1).toLocaleString('zh-CN', { hour12: false });
-        return `<tr class="fhr-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer">
+        const badge = m.confluenceTag
+            ? ` <span style="display:inline-block;padding:1px 5px;border-radius:4px;background:rgba(220,38,38,.15);color:#ef4444;font-size:11px;font-weight:600">${escHtml(m.confluenceTag)}</span>`
+            : '';
+        const excessCell = Number.isFinite(m.excessOverBtcPercent) ? pctSpan(m.excessOverBtcPercent * 100, 2) : '--';
+        const volRatioCell = Number.isFinite(m.lastBarVolumeRatio) ? `${m.lastBarVolumeRatio.toFixed(1)}x` : '--';
+        return `<tr class="fhr-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer${m.confluenceTag ? ';background:rgba(220,38,38,.05)' : ''}">
             <td>${idx + 1}</td>
-            <td><strong>${escHtml(m.symbol)}</strong></td>
+            <td><strong>${escHtml(m.symbol)}</strong>${badge}</td>
             <td>${fmtNum(m.price)}</td>
             <td>${pctSpan(m.windowChangePercent * 100, 2)}</td>
+            <td>${excessCell}</td>
             <td>${pctSpan(m.prevBarChangePercent * 100, 2)}</td>
             <td>${pctSpan(m.lastBarChangePercent * 100, 2)}</td>
+            <td>${volRatioCell}</td>
             <td><span class="streak-pill">${m.streak}根</span> ${pctSpan(m.streakChangePercent * 100, 2)}</td>
             <td>${fmtVol(m.lastBarQuoteVolume)}</td>
             <td>${fmtVol(m.quoteVolume24h)}</td>
@@ -1159,8 +1166,10 @@ function renderFourHourRiseTable(r) {
                 <th>币种</th>
                 <th>现价</th>
                 <th>${r.periods}根4h涨幅</th>
+                <th>相对BTC</th>
                 <th>前一根4h</th>
                 <th>最新4h</th>
+                <th>最新量比</th>
                 <th>实际连阳(累计)</th>
                 <th>最新4h成交额</th>
                 <th>24h成交额</th>
@@ -1247,11 +1256,18 @@ async function loadHourlyRise(refresh, silent) {
             const trs = r.matches.map(m => {
                 const end = new Date(m.oiEndTime).toLocaleString('zh-CN', { hour12: false });
                 const span = ((m.oiEndTime - m.oiStartTime) / 3600000).toFixed(0);
-                return `<tr class="hr-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer">
-                    <td><strong>${escHtml(m.symbol)}</strong></td>
+                const badge = m.confluenceTag
+                    ? ` <span style="display:inline-block;padding:1px 5px;border-radius:4px;background:rgba(220,38,38,.15);color:#ef4444;font-size:11px;font-weight:600">${escHtml(m.confluenceTag)}</span>`
+                    : '';
+                const excessCell = Number.isFinite(m.excessOverBtcPercent) ? pctSpan(m.excessOverBtcPercent * 100, 2) : '--';
+                const frCell = Number.isFinite(m.fundingRate) ? pctSpan(m.fundingRate * 100, 4) : '--';
+                return `<tr class="hr-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer${m.confluenceTag ? ';background:rgba(220,38,38,.05)' : ''}">
+                    <td><strong>${escHtml(m.symbol)}</strong>${badge}</td>
                     <td>${fmtNum(m.price)}</td>
                     <td>${pctSpan(m.priceChangePercent * 100, 2)}</td>
+                    <td>${excessCell}</td>
                     <td>${pctSpan(m.oiChangePercent * 100, 2)}</td>
+                    <td>${frCell}</td>
                     <td>${m.periods}h</td>
                     <td>${span}h</td>
                     <td>${fmtVol(m.quoteVolume24h)}</td>
@@ -1262,7 +1278,7 @@ async function loadHourlyRise(refresh, silent) {
                 <div class="result-summary">共 ${r.matchedCount} 个命中 · 扫描 ${r.totalSymbols} 个币 ·
                     OI 缺失 ${r.skippedNoOi} 个 · 扫描于 ${scanned} · 点行看资金流</div>
                 <div class="result-table-wrap"><table class="result-table">
-                    <thead><tr><th>币种</th><th>现价</th><th>窗口涨幅</th><th>OI 变化</th>
+                    <thead><tr><th>币种</th><th>现价</th><th>窗口涨幅</th><th>相对BTC</th><th>OI 变化</th><th>费率</th>
                     <th>连涨</th><th>OI 区间</th><th>24h 成交额</th><th>OI 截止</th></tr></thead>
                     <tbody>${trs}</tbody></table></div>`;
             box.querySelectorAll('.hr-row').forEach(tr => tr.addEventListener('click', () => {
@@ -1447,9 +1463,13 @@ async function loadSetup(refresh) {
             const head = `<th>${cols.head.join('</th><th>')}</th><th>说明</th>`;
             const rows = r.matches.map(m => {
                 const tds = cols.cells(m).map(v => `<td>${v}</td>`).join('');
-                return `<tr class="su-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer">
+                const isConfluence = m.note && m.note.startsWith('[🔥');
+                const noteStyle = isConfluence
+                    ? 'font-size:12px;color:#ef4444;font-weight:600'
+                    : 'font-size:12px;color:var(--text-dim)';
+                return `<tr class="su-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer${isConfluence ? ';background:rgba(220,38,38,.06)' : ''}">
                     <td><strong>${escHtml(m.symbol)}</strong></td>${tds}
-                    <td style="font-size:12px;color:var(--text-dim)">${escHtml(m.note || '')}</td></tr>`;
+                    <td style="${noteStyle}">${escHtml(m.note || '')}</td></tr>`;
             }).join('');
             box.innerHTML = `
                 <div class="result-summary">共 ${r.matchedCount} 个命中 · 扫描 ${r.totalSymbols} 个币 ·

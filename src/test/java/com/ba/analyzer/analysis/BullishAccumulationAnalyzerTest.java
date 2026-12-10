@@ -250,4 +250,56 @@ class BullishAccumulationAnalyzerTest {
         List<AnalysisReport.CoinAnalysis> r = analyzer.doAnalyze(Map.of("ROUNDTRIPUSDT", list), defaultParams());
         assertTrue(r.isEmpty(), "跌穿前波起涨点的圣诞树归零形态不应进入二波缩量观察池");
     }
+
+    @Test
+    void ignoresAncientCrashVolumeSpikeAndRejectsSlowBleedNewLow() {
+        // 1) 50 天前有 5 亿 U 暴跌天量，但主升波段峰值仅 3000 万 U，近 5 日 1500 万 U (0.5x > 0.15x) 不应被误判为缩量坑
+        List<KlineData> klines = secondWavePitSeries(1.53, 1.54, 1.55);
+        for (int i = 0; i < 5; i++) klines.get(i).setQuoteAssetVolume("500000000");
+        for (int i = 43; i <= 47; i++) klines.get(i).setQuoteAssetVolume("30000000");
+        for (int i = 55; i <= 59; i++) klines.get(i).setQuoteAssetVolume("15000000");
+        assertTrue(analyzer.doAnalyze(Map.of("FAKEPITUSDT", klines), defaultParams()).isEmpty());
+
+        // 2) 持续缓跌创新低(收阴且跌破近4日最低收盘与MA5)应被拦截
+        List<KlineData> slowBleed = secondWavePitSeries(1.53, 1.51, 1.49);
+        assertTrue(analyzer.doAnalyze(Map.of("BLEEDUSDT", slowBleed), defaultParams()).isEmpty());
+
+        // 3) 负费率给予 +5 逼空潜伏加分
+        List<KlineData> good = secondWavePitSeries(1.53, 1.54, 1.55);
+        when(dataFetchService.getLastFundingRates()).thenReturn(Map.of("EVAAUSDT", -0.0005));
+        List<AnalysisReport.CoinAnalysis> boosted = analyzer.doAnalyze(Map.of("EVAAUSDT", good), defaultParams());
+        assertEquals(1, boosted.size());
+        assertEquals(100, boosted.get(0).getScore()); // 95 + 5 = 100
+        assertTrue(boosted.get(0).getDetail().contains("费率-0.0500%"), boosted.get(0).getDetail());
+    }
+
+    @Test
+    void track2RejectsRollerCoasterRangeAndBearishTakerOiBuild() {
+        // 构造低位 + 5日OI增30% 样本
+        List<OpenInterestData> ois = List.of(oi(100), oi(105), oi(112), oi(110), oi(120), oi(130));
+        when(dataFetchService.fetchOpenInterestHistoryBatch(anyList(), anyInt()))
+                .thenReturn(Map.of("COASTERUSDT", ois, "SHORTBUILDUSDT", ois));
+
+        // 1) 10日内中途暴涨到 1.40 再暴跌回 1.01（首尾看似平盘，但10日收盘振幅 38.6% > 20%）-> 拒绝
+        List<KlineData> coaster = new ArrayList<>();
+        for (int i = 0; i < 40; i++) coaster.add(k(1.50, 1.53, 1.47, 1.50, 8_000_000));
+        for (int i = 0; i < 19; i++) coaster.add(k(1.03, 1.05, 1.01, 1.03, 5_000_000));
+        coaster.set(54, k(1.03, 1.45, 1.02, 1.40, 15_000_000)); // 5天前过山车拉高
+        coaster.add(k(0.99, 1.02, 0.98, 1.01, 5_000_000));
+        assertTrue(analyzer.doAnalyze(Map.of("COASTERUSDT", coaster), defaultParams()).isEmpty());
+
+        // 2) 10日窄幅横盘 + OI增30%，但近5日主动买盘占比仅 35% (<50%) 且非负费率（主力加空建仓）-> 拒绝
+        List<KlineData> shortBuild = new ArrayList<>();
+        for (int i = 0; i < 40; i++) shortBuild.add(k(1.50, 1.53, 1.47, 1.50, 8_000_000));
+        for (int i = 0; i < 19; i++) {
+            KlineData bar = k(1.03, 1.05, 1.01, 1.03, 5_000_000);
+            bar.setTakerBuyQuoteAssetVolume("1750000"); // 35% 主动买盘
+            shortBuild.add(bar);
+        }
+        KlineData last = k(0.99, 1.02, 0.98, 1.01, 5_000_000);
+        last.setTakerBuyQuoteAssetVolume("1750000");
+        shortBuild.add(last);
+        when(dataFetchService.getLastFundingRates()).thenReturn(Map.of("SHORTBUILDUSDT", 0.0002));
+        assertTrue(analyzer.doAnalyze(Map.of("SHORTBUILDUSDT", shortBuild), defaultParams()).isEmpty());
+    }
 }

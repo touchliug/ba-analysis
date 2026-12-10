@@ -307,4 +307,53 @@ class FourHourRiseAlertServiceTest {
 
         assertThat(service.scan(2).matchedCount()).isZero();
     }
+
+    @Test
+    void filtersByBtcExcessVolumeRatioClosePosAndTagsConfluence() {
+        long t0 = 100 * FOUR_HOUR_MS;
+        when(symbols.getSymbolNames()).thenReturn(List.of("BTCUSDT", "WEAKUSDT", "LEADUSDT"));
+        // BTC 两根 4h 共涨 +4%
+        List<KlineData> btc = List.of(
+                bar(t0 - 3 * FOUR_HOUR_MS, 100, 100, 10_000_000),
+                bar(t0 - 2 * FOUR_HOUR_MS, 100, 102, 10_000_000),
+                bar(t0 - 1 * FOUR_HOUR_MS, 102, 104, 10_000_000));
+        // WEAKUSDT 只涨 +4.5% (超额仅 +0.5% < 1.0%) -> 被超额过滤
+        List<KlineData> weak = List.of(
+                bar(t0 - 3 * FOUR_HOUR_MS, 10, 10, 2_000_000),
+                bar(t0 - 2 * FOUR_HOUR_MS, 10, 10.2, 2_000_000),
+                bar(t0 - 1 * FOUR_HOUR_MS, 10.2, 10.45, 4_000_000));
+        // LEADUSDT 涨 +12% (超额 +8%), 最新 4h 放量 2x, 收盘位置好, 且命中启动扫描共振
+        KlineData leadLast = bar(t0 - 1 * FOUR_HOUR_MS, 10.5, 11.2, 4_000_000);
+        leadLast.setHigh("11.3");
+        leadLast.setLow("10.4");
+        List<KlineData> lead = List.of(
+                bar(t0 - 3 * FOUR_HOUR_MS, 10, 10, 2_000_000),
+                bar(t0 - 2 * FOUR_HOUR_MS, 10, 10.5, 2_000_000),
+                leadLast);
+
+        when(dataFetch.fetchKlines(anyList(), eq("4h"), anyInt()))
+                .thenReturn(Map.of("BTCUSDT", btc, "WEAKUSDT", weak, "LEADUSDT", lead));
+
+        SetupScanService mockSetup = mock(SetupScanService.class);
+        when(mockSetup.getCachedMatchedSymbols(SetupScanService.TYPE_VOLUME_SPIKE))
+                .thenReturn(java.util.Set.of("LEADUSDT"));
+        when(mockSetup.getCachedMatchedSymbols(SetupScanService.TYPE_FLAG_BREAKOUT)).thenReturn(java.util.Set.of());
+        when(mockSetup.getCachedMatchedSymbols(SetupScanService.TYPE_PULLBACK_CONFIRM)).thenReturn(java.util.Set.of());
+        when(mockSetup.getCachedMatchedSymbols(SetupScanService.TYPE_RETAIL_SHORT)).thenReturn(java.util.Set.of());
+
+        props.getFourHourAlert().setMinLastBarVolumeRatio(1.3);
+        props.getFourHourAlert().setMinLastBarClosePosition(0.5);
+        props.getFourHourAlert().setMinExcessOverBtcPercent(1.0);
+        FourHourRiseAlertService enhanced = new FourHourRiseAlertService(
+                dataFetch, symbols, emailService, props, mockSetup, 30_000L, clock::get);
+
+        FourHourRiseAlertService.ScanResult r = enhanced.scan(2);
+        assertThat(r.matchedCount()).isEqualTo(1);
+        FourHourRiseAlertService.Match m = r.matches().get(0);
+        assertThat(m.symbol()).isEqualTo("LEADUSDT");
+        assertThat(m.excessOverBtcPercent()).isCloseTo(0.08, within(1e-6));
+        assertThat(m.lastBarVolumeRatio()).isCloseTo(2.0, within(1e-6));
+        assertThat(m.confluenceTag()).contains("放量突破");
+        assertThat(FourHourRiseAlertService.buildEmailHtml(r)).contains("🔥共振:放量突破").contains("相对BTC超额");
+    }
 }

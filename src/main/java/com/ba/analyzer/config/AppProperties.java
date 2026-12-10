@@ -137,6 +137,12 @@ public class AppProperties {
         private int minScore = 0;
         // 资金费率下限(小数, 如 -0.001 = -0.10%): 低于此值说明空头极度拥挤处于重度负费率逼空局, 禁止做空
         private double minFundingRate = -0.001;
+        // 20日平均日成交额下限(USDT, 0=不过滤; 配置文件默认 200 万 U)
+        private double minLiquidityUsdt = 0.0;
+        // 最低盈亏比过滤(takeProfit / stopPct, 0=不过滤; 配置文件默认 1.2)
+        private double minRiskReward = 0.0;
+        // 按前波连涨涨幅回吐比例动态止盈(如 0.382 表示至少回吐前波涨幅的 38.2%, 与 takeProfitPct 取较大值; 0=关闭)
+        private double retraceTakeProfitRatio = 0.0;
     }
 
     /** N日区间: 合并原 N日高低点 + N日最低。列出区间高低点、现价位置, 标记豹子号/整数关口。 */
@@ -260,6 +266,10 @@ public class AppProperties {
         private double minQuoteVolume24h = 0.0;
         /** 连阳窗口累计最小涨幅(%, 0=不过滤; 配置文件默认 1.5%)。 */
         private double minPriceChangePercent = 0.0;
+        /** 窗口 OI 最小净增幅(%, 0=只要求 >0; 配置文件默认 2.0%)。 */
+        private double minOiChangePercent = 0.0;
+        /** 相对 BTC 同窗口最小超额涨幅(%, 0=不过滤; 配置文件默认 0.5%)。 */
+        private double minExcessOverBtcPercent = 0.0;
     }
 
     /** 4h K 线连涨后台监控与邮件告警。 */
@@ -272,6 +282,12 @@ public class AppProperties {
         private double minQuoteVolume24h = 0.0;
         /** 连涨窗口累计最小涨幅(%, 0=不过滤; 配置文件默认 2.0%)。 */
         private double minWindowChangePercent = 0.0;
+        /** 最新一根 4h 成交额 / 前 6 根 4h 均额下限 (0=不过滤; 配置文件默认 1.3)。 */
+        private double minLastBarVolumeRatio = 0.0;
+        /** 最新一根 4h 收盘位置下限 (0-1, 0=不过滤; 配置文件默认 0.5 过滤长上影诱多)。 */
+        private double minLastBarClosePosition = 0.0;
+        /** 相对 BTC 同窗口最小超额涨幅(%, 0=不过滤; 配置文件默认 1.0% 过滤大盘普涨跟风)。 */
+        private double minExcessOverBtcPercent = 0.0;
         private MailConfig mail = new MailConfig();
 
         @Data
@@ -319,6 +335,10 @@ public class AppProperties {
         private int breakoutDays = 20;
         /** true = 必须站上 N 日高才算 (纯放量不突破不出信号)。 */
         private boolean requireBreakout = true;
+        /** 触发根开盘价距 N 日高最大偏离上限(%, 0=不限): 过滤早已远离颈线的加速末端追高。 */
+        private double maxDistanceAboveBreakoutPercent = 15.0;
+        /** 触发根主动买盘占比下限(taker_buy_quote / quote_vol, 0=不过滤; 数据缺失时不拦截)。 */
+        private double minTakerBuyRatio = 0.50;
     }
 
     /** 高位旗形: 一波大涨后窄幅横盘, 放量突破旗形上沿。 */
@@ -334,6 +354,8 @@ public class AppProperties {
         private double maxFlagRangePercent = 8.0;
         /** 旗形下沿距近 N 日波段最高价的最大回撤上限 (%), 防止把暴跌腰斩后的半山腰下跌中继误判为高位旗形。 */
         private double maxPullbackFromPeakPercent = 20.0;
+        /** 旗形均量 / 旗杆期均量上限 (0=不过滤; 配置文件默认 0.7 要求旗形缩量整理)。 */
+        private double maxFlagToPoleVolumeRatio = 0.0;
         /** 突破根量能 / 旗形均量 >= 此倍数。 */
         private double minBreakoutVolumeMultiple = 1.5;
         /** 目标 = 旗形上沿 + 旗高 × 此倍数 (measured move)。 */
@@ -345,10 +367,12 @@ public class AppProperties {
     public static class PullbackConfirmConfig {
         /** 在最近多少根 1h 里找脉冲。 */
         private int spikeLookbackBars = 48;
-        /** 脉冲定义: 单根涨幅下限 (%). */
+        /** 脉冲定义: 涨幅下限 (%). */
         private double minSpikeChangePercent = 30.0;
         /** 脉冲定义: 成交额 / 前 24 根均量 >= 此倍数。 */
         private double minSpikeVolumeMultiple = 20.0;
+        /** 脉冲最多允许由多少根连续 1h 阳线合并构成 (默认 3, 兼容多根连续推进式脉冲)。 */
+        private int maxSpikeBars = 3;
         /** 回踩起点 (38.2%)。 */
         private double minRetrace = 0.382;
         /** 回踩上限 (78.6%); 超过说明结构已破。 */
@@ -357,6 +381,10 @@ public class AppProperties {
         private double maxPullbackVolumeRatio = 0.5;
         /** 确认根量能 / 前 6 根均量 >= 此倍数。 */
         private double minConfirmVolumeRatio = 1.0;
+        /** 确认根收盘位置下限 (0-1, 0=不过滤; 过滤长上影假确认)。 */
+        private double minConfirmClosePosition = 0.55;
+        /** 最低盈亏比下限 (0=不过滤; 过滤离前高过近的低盈亏比单)。 */
+        private double minRiskReward = 1.2;
     }
 
     /** 散户空头拥挤: 点火前的观察名单, 不是买点。 */

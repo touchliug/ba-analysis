@@ -192,4 +192,25 @@ class FirstYinDayAnalyzerTest {
         assertEquals(1, ok.getMatchedCount());
         assertTrue(ok.getCoins().get(0).getDetail().contains("[多头平仓]"), ok.getCoins().get(0).getDetail());
     }
+
+    @Test
+    void filtersByLiquidityMinRiskRewardAndSupportsDynamicRetraceTp() {
+        when(dataFetchService.fetchDailyKlines(anyList(), anyInt()))
+                .thenReturn(Map.of("ALTUSDT", series(STANDARD, 113.5)));
+
+        // 1) 样本成交额仅 10000 U < 200 万 U -> 流动性过滤拦截
+        assertEquals(0, analyzer.analyze(List.of("ALTUSDT"), Map.of("minLiquidityUsdt", 2_000_000.0)).getMatchedCount());
+
+        // 2) 止损约 7.67%, 固定止盈 10% (RR=1.30): 若 minRiskReward=1.5 应过滤
+        assertEquals(0, analyzer.analyze(List.of("ALTUSDT"), Map.of("minRiskReward", 1.5)).getMatchedCount());
+
+        // 3) 若连涨 80% + 开启 retraceTakeProfitRatio=0.382 -> 动态止盈 30.56% (> 固定 10%), 盈亏比大幅提高可通过
+        double[][] bigRun = {{102, 100}, {100, 125}, {125, 155}, {155, 180}, {180, 170}};
+        when(dataFetchService.fetchDailyKlines(anyList(), anyInt()))
+                .thenReturn(Map.of("BIGUSDT", series(bigRun, 169.0)));
+        AnalysisReport dyn = analyzer.analyze(List.of("BIGUSDT"),
+                Map.of("minRiskReward", 2.0, "retraceTakeProfitRatio", 0.382));
+        assertEquals(1, dyn.getMatchedCount());
+        assertTrue(dyn.getCoins().get(0).getDetail().contains("(-31%)"), dyn.getCoins().get(0).getDetail());
+    }
 }

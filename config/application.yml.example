@@ -99,7 +99,7 @@ binance:
       take-profit-pct: 10.0
       stop-buffer-pct: 1.0
       max-stop-loss-pct: 15.0
-      min-score: 0
+      min-score: 55               # 过滤主升浪中途缩量小阴线洗盘(阶段二小分歧), 只空高分派发首阴
       min-funding-rate: -0.001
       min-liquidity-usdt: 2000000
       min-risk-reward: 1.2
@@ -185,7 +185,7 @@ binance:
     short-term-analysis: "0 */5 * * * ?"  # 日内批次 (多空比异动)
     hourly-scan: "0 10 * * * ?"           # 小时连涨+OI净增: 整点后 10 分钟, 等 ba-sync 写入上一小时 OI
     four-hour-alert: "0 5 0/4 * * ?"      # 4h连涨告警: 每 4 小时整点后第 5 分钟
-    setup-scan: "0 40 * * * ?"            # 启动扫描: 整点后 40 分钟, 与 hourly-scan 错开
+    setup-scan: "0 12 * * * ?"            # 启动扫描: 整点后 12 分钟, 紧接 hourly-scan(:10) 后立即捕捉启动
 
   # 每小时扫描: 最近 N 根已收盘 1h 线连阳 + 同窗口 sum_open_interest 净增 (独立页面)
   hourly-scan:

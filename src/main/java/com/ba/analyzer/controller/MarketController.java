@@ -231,7 +231,9 @@ public class MarketController {
             Double buyPct = vol <= 0 ? null
                     : Math.round(parseDouble(k.getTakerBuyQuoteAssetVolume()) / vol * 1000.0) / 10.0;
             long bucket = Math.floorDiv(k.getOpenTime(), barMs);
-            OpenInterestData oi = oiByBucket.get(bucket);
+            // K线展示的是周期收盘价 close(对应 bucket+1 整点快照); 最新未收盘根或单点回退到 bucket
+            OpenInterestData oi = oiByBucket.getOrDefault(bucket + 1, oiByBucket.get(bucket));
+            Double topPos = topPosByBucket.getOrDefault(bucket + 1, topPosByBucket.get(bucket));
 
             Map<String, Object> p = new LinkedHashMap<>();
             p.put("t", k.getOpenTime());
@@ -239,7 +241,7 @@ public class MarketController {
             p.put("buyPct", buyPct);
             p.put("oiCoin", oi == null ? null : oi.getOpenInterestValue());
             p.put("oiUsd", oi == null ? null : oi.getOpenInterestNotionalValue());
-            p.put("topPos", topPosByBucket.get(bucket));
+            p.put("topPos", topPos);
             points.add(p);
         }
 

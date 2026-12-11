@@ -177,6 +177,12 @@ public class FourHourRiseAlertService {
         return clampPeriods(appProperties.getFourHourAlert().getPeriods());
     }
 
+    /** 无锁读取当前内存缓存快照（不触发扫描、不阻塞，供工作流总览页使用）。 */
+    public ScanResult peekCached(int periods) {
+        ScanResult cached = slots.get(clampPeriods(periods));
+        return cached == null ? null : withCurrentMailStatus(cached);
+    }
+
     public ScanResult getLatest(int periods, boolean refresh) {
         int n = clampPeriods(periods);
         long now = clock.getAsLong();

@@ -14,7 +14,8 @@ import java.util.Map;
 /**
  * 每小时预热「启动扫描」四个缓存槽，并在出现 🔥S级共振（潜伏池 + 点火器）时触发即时邮件告警。
  *
- * <p>放在整点后 40 分钟：与 hourly-scan（:10）错开，且 ba-sync 的 1h OI 在 :05/:35 入库。
+ * <p>放在整点后 12 分钟：ba-sync 在 :05 把上一小时 1h K 线与 OI 入库，hourly-scan 在 :10 跑，
+ * 这里紧接在 :12 跑完启动扫描并触发 🔥S级共振告警，避免等到 :40 错失最佳启动窗口。
  * 扫描失败不动上一次快照，页面继续读旧结果。
  */
 @Slf4j
@@ -44,7 +45,7 @@ public class SetupScanScheduler {
         this.workflowConfluenceService = workflowConfluenceService;
     }
 
-    @Scheduled(cron = "${binance.schedule.setup-scan:0 40 * * * ?}")
+    @Scheduled(cron = "${binance.schedule.setup-scan:0 12 * * * ?}")
     public void runSetupScan() {
         if (!appProperties.getSetupScan().isEnabled()) return;
         try {

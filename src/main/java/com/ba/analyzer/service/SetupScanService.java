@@ -224,6 +224,11 @@ public class SetupScanService {
         }
     }
 
+    /** 无锁读取当前内存缓存快照（不触发扫描、不阻塞，供工作流总览页使用）。 */
+    public ScanResult peekCached(String type) {
+        return slots.get(normalizeType(type));
+    }
+
     /**
      * 读取指定类型当前内存缓存中的命中币种集合（纯内存 O(1) 读取，不触发扫描、不取锁，供跨策略共振打标使用）。
      * 缓存过期（超过 2 小时）或未扫描过时返回空集合。
@@ -275,13 +280,20 @@ public class SetupScanService {
         List<SetupMatch> retails = new ArrayList<>();
 
         double btc1hChg = Double.NaN;
+        double btc24hChg = Double.NaN;
         List<KlineData> btcH1 = closedOnly(h1Raw.get("BTCUSDT"), startedAt);
         if (!btcH1.isEmpty()) {
             KlineData btcLast = btcH1.get(btcH1.size() - 1);
             if (btcLast.getOpenPrice() > 0 && startedAt - btcLast.getCloseTime() <= KLINE_STALE_MS) {
                 btc1hChg = btcLast.getClosePrice() / btcLast.getOpenPrice() - 1;
+                if (btcH1.size() >= 25) {
+                    double btc24Open = btcH1.get(btcH1.size() - 25).getClosePrice();
+                    if (btc24Open > 0) btc24hChg = btcLast.getClosePrice() / btc24Open - 1;
+                }
             }
         }
+        boolean btcCrash = (Double.isFinite(btc1hChg) && btc1hChg <= -0.025)
+                || (Double.isFinite(btc24hChg) && btc24hChg <= -0.06);
 
         for (Map.Entry<String, List<KlineData>> entry : h1Raw.entrySet()) {
             String symbol = entry.getKey();
@@ -295,7 +307,7 @@ public class SetupScanService {
             Ctx ctx = new Ctx(symbol, h1, closedOnly(d1Raw.get(symbol), startedAt),
                     orEmpty(oiRaw.get(symbol)), orEmpty(retailRaw.get(symbol)),
                     orEmpty(topRaw.get(symbol)), funding.getOrDefault(symbol, 0.0),
-                    qv24, startedAt, btc1hChg);
+                    qv24, startedAt, btc1hChg, btcCrash);
             try {
                 addIfPresent(spikes, detectVolumeSpike(ctx, cfg.getVolumeSpike()));
                 addIfPresent(flags, detectFlagBreakout(ctx, cfg.getFlagBreakout()));
@@ -310,7 +322,7 @@ public class SetupScanService {
         Set<String> crowdedShorts = new HashSet<>(retails.size() * 2);
         for (SetupMatch r : retails) crowdedShorts.add(r.symbol());
         if (workflowConfluenceService != null) {
-            workflowConfluenceService.recordRetailShortSymbols(crowdedShorts);
+            workflowConfluenceService.recordRetailShortMatches(retails);
         }
         spikes = tagConfluence(spikes, crowdedShorts, workflowConfluenceService);
         flags = tagConfluence(flags, crowdedShorts, workflowConfluenceService);
@@ -414,8 +426,9 @@ public class SetupScanService {
         double oiChg = Double.isFinite(oiChgRaw) ? oiChgRaw : 0.0;
         String oiNote = Double.isFinite(oiChgRaw) ? String.format(Locale.ROOT, " · OI24h %+.1f%%", oiChgRaw * 100) : "";
         String takerNote = Double.isFinite(takerRatio) ? String.format(Locale.ROOT, " · 买盘 %.0f%%", takerRatio * 100) : "";
-        String btcNote = (Double.isFinite(c.btc1hChange()) && c.btc1hChange() <= -0.005)
-                ? " · 逆势抗跌" : "";
+        String btcNote = c.btcCrash()
+                ? " · ⚠️大盘急跌慎追"
+                : (Double.isFinite(c.btc1hChange()) && c.btc1hChange() <= -0.005) ? " · 逆势抗跌" : "";
         String chaseWarn = change >= 0.25 ? " · 追高谨慎" : "";
         String note = String.format(Locale.ROOT,
                 "1h %+.1f%% · 量 %.0fx · %s %.4f%s%s%s%s",
@@ -503,9 +516,10 @@ public class SetupScanService {
         double target = flagHigh + (flagHigh - flagLow) * cfg.getTargetFlagHeights();
         double rr = riskReward(trig.getClosePrice(), stop, target);
 
+        String btcWarn = c.btcCrash() ? " · ⚠️大盘急跌慎追" : "";
         String note = String.format(Locale.ROOT,
-                "波段 %+.0f%% · 旗形 %dh 振幅 %.1f%% · 破 %.4f · 量 %.1fx",
-                priorGain * 100, cfg.getFlagBars(), range * 100, flagHigh, mult);
+                "波段 %+.0f%% · 旗形 %dh 振幅 %.1f%% · 破 %.4f · 量 %.1fx%s",
+                priorGain * 100, cfg.getFlagBars(), range * 100, flagHigh, mult, btcWarn);
         return new SetupMatch(c.symbol(), trig.getClosePrice(), trig.getClosePrice() / trig.getOpenPrice() - 1,
                 priorGain, mult, range, flagHigh, stop, target, rr,
                 0, 0, 0, c.funding(), c.quoteVolume24h(), trig.getCloseTime(), cfg.getFlagBars(), note);
@@ -610,12 +624,14 @@ public class SetupScanService {
         double rr = riskReward(trig.getClosePrice(), stop, target);
         if (cfg.getMinRiskReward() > 0 && rr < cfg.getMinRiskReward()) return null;
 
+        String btcWarn = c.btcCrash() ? " · ⚠️大盘急跌慎追" : "";
         String note = String.format(Locale.ROOT,
-                "脉冲 %+.0f%% · 回踩 %.1f%% · 确认 %+.1f%% · 缩量 %.0f%%",
+                "脉冲 %+.0f%% · 回踩 %.1f%% · 确认 %+.1f%% · 缩量 %.0f%%%s",
                 (waveHigh / preSpikeClose - 1) * 100,
                 retrace * 100,
                 (trig.getClosePrice() / trig.getOpenPrice() - 1) * 100,
-                spikePeakVol > 0 ? pullbackAvg / spikePeakVol * 100 : 0);
+                spikePeakVol > 0 ? pullbackAvg / spikePeakVol * 100 : 0,
+                btcWarn);
         return new SetupMatch(c.symbol(), trig.getClosePrice(),
                 trig.getClosePrice() / trig.getOpenPrice() - 1,
                 0, trig.getQuoteVolume() / Math.max(prevAvg, 1e-9), retrace,
@@ -682,7 +698,7 @@ public class SetupScanService {
     private record Ctx(String symbol, List<KlineData> h1, List<KlineData> d1,
                        List<OpenInterestData> oi, List<LongShortRatioData> retail,
                        List<LongShortRatioData> top, double funding,
-                       double quoteVolume24h, long now, double btc1hChange) {
+                       double quoteVolume24h, long now, double btc1hChange, boolean btcCrash) {
     }
 
     private static List<SetupMatch> tagConfluence(List<SetupMatch> list, Set<String> crowdedShorts,

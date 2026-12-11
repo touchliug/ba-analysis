@@ -252,8 +252,8 @@ public class AppProperties {
         private String hourlyScan = "0 10 * * * ?";
         /** 每 4 小时整点后第 5 分钟: 等 ba-sync 在 :01 把刚收盘的 4h K 线写入库。 */
         private String fourHourAlert = "0 5 0/4 * * ?";
-        /** 整点后 40 分钟: 与 hourly-scan 错开, 避免两轮全市场扫描撞在一起。 */
-        private String setupScan = "0 40 * * * ?";
+        /** 整点后 12 分钟: 等 ba-sync 在 :05 写完上一小时 1h K线/OI 后立即扫描, 与 hourly-scan(:10) 错开 2 分钟。 */
+        private String setupScan = "0 12 * * * ?";
     }
 
     /** 每小时扫描: 最近 N 根已收盘 1h 线连阳 + 同窗口 sum_open_interest 净增。 */

@@ -573,4 +573,26 @@ class SetupScanServiceTest {
                 .startsWith("[🔥共振:空头拥挤]");
         assertThat(service.getCachedMatchedSymbols(SetupScanService.TYPE_VOLUME_SPIKE)).contains("AAAUSDT");
     }
+
+    @Test
+    void addsBtcCrashWarningAndSupportsLockFreePeekCached() {
+        assertThat(service.peekCached(SetupScanService.TYPE_VOLUME_SPIKE)).isNull();
+        verify(dataFetch, times(0)).fetchKlines(anyList(), anyString(), anyInt());
+
+        when(symbols.getSymbolNames()).thenReturn(List.of("BTCUSDT", "AAAUSDT"));
+        List<KlineData> btcH1 = flatBars(now - 2 * H, 24, 50_000, 10_000_000);
+        btcH1.add(bar(now - H, 50_000, 50_100, 48_000, 48_200, 80_000_000)); // -3.6% 急跌
+        List<KlineData> aaaH1 = flatBars(now - 2 * H, 24, 1.0, 1_000_000);
+        aaaH1.add(bar(now - H, 1.0, 1.75, 0.99, 1.70, 20_000_000));
+        when(dataFetch.fetchKlines(anyList(), eq("1h"), anyInt()))
+                .thenReturn(Map.of("BTCUSDT", btcH1, "AAAUSDT", aaaH1));
+        when(dataFetch.fetchKlines(anyList(), eq("1d"), anyInt()))
+                .thenReturn(Map.of("BTCUSDT", flatDaily(20, 52_000, 48_000, 50_000),
+                        "AAAUSDT", flatDaily(20, 1.5, 1.0, 1.2)));
+
+        SetupScanService.ScanResult res = service.scanAll().get(SetupScanService.TYPE_VOLUME_SPIKE);
+        assertThat(res.matchedCount()).isEqualTo(1);
+        assertThat(res.matches().get(0).note()).contains("⚠️大盘急跌慎追");
+        assertThat(service.peekCached(SetupScanService.TYPE_VOLUME_SPIKE)).isNotNull();
+    }
 }

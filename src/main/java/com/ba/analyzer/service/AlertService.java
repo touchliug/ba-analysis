@@ -123,7 +123,8 @@ public class AlertService {
                 if (quote24h < MIN_QUOTE_24H && vol1h < MIN_QUOTE_1H) continue;
 
                 double oiChg = 0;
-                Double oiNow = oi.get(t), oiPrev = oi.get(t - HOUR);
+                // K线 open_time=t 覆盖 [t, t+1h), 对应收盘时刻 OI 快照在 t+1h, 开盘基准在 t
+                Double oiNow = oi.get(t + HOUR), oiPrev = oi.get(t);
                 if (oiNow != null && oiPrev != null && oiPrev > 0) oiChg = oiNow / oiPrev - 1;
 
                 String note = String.format("成交 %.0f万 · 量比 %.1fx · OI %+.1f%% · 费率 %.4f%%",

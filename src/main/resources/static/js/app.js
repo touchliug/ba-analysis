@@ -178,19 +178,22 @@ const RATIO_LABELS = {
     TAKER: '主动买卖比'
 };
 const TICKER_TITLES = { gainers: '24h 涨幅榜', losers: '24h 跌幅榜', volume: '24h 成交额榜' };
-const MARKET_ITEMS = [
-    { view: 'market-four-hour-rise', label: '4h连涨告警' },
-    { view: 'market-hourly-rise', label: '小时连涨OI增' },
+const CORE_SCAN_ITEMS = [
+    { view: 'market-workflow', label: '🔥 共振工作流' },
     { view: 'market-setup', label: '启动扫描' },
+    { view: 'market-four-hour-rise', label: '4h连涨告警' },
+    { view: 'market-hourly-rise', label: '小时连涨OI增' }
+];
+const CORE_DAILY_ANALYZERS = new Set(['底部吸筹', '持仓背离', '首阴日']);
+const MARKET_ITEMS = [
+    { view: 'market-flow', label: '资金流' },
     { view: 'market-alert', label: '异动预警' },
     { view: 'market-screen', label: '选币' },
-    { view: 'market-stage', label: '阶段扫描' },
     { view: 'market-lsr', label: '多空比' },
-    { view: 'market-flow', label: '资金流' },
+    { view: 'market-funding', label: '资金费率' },
     { view: 'market-gainers', label: '涨幅榜' },
     { view: 'market-losers', label: '跌幅榜' },
-    { view: 'market-volume', label: '成交额榜' },
-    { view: 'market-funding', label: '资金费率' }
+    { view: 'market-volume', label: '成交额榜' }
 ];
 
 /* ===== State ===== */
@@ -238,25 +241,47 @@ function renderSidebar() {
     const nav = document.querySelector('.sidebar-nav');
     let html = `<button class="nav-item${state.currentView === 'overview' ? ' active' : ''}" data-view="overview">总览</button>`;
 
-    html += `<div class="nav-group-label">分析器</div>`;
-    for (const name of state.analyzers) {
+    const renderAnalyzerBtn = (name) => {
         const report = state.latestReports[name];
         const count = report ? report.matchedCount : 0;
         const badgeClass = count === 0 ? 'nav-badge zero' : 'nav-badge';
         const isActive = state.currentView === 'detail' && state.currentAnalyzer === name;
-        html += `<button class="nav-item${isActive ? ' active' : ''}" data-view="detail" data-name="${escHtml(name)}">
+        return `<button class="nav-item${isActive ? ' active' : ''}" data-view="detail" data-name="${escHtml(name)}">
             <span>${escHtml(name)}</span>
             <span class="${badgeClass}">${count}</span>
         </button>`;
+    };
+
+    html += `<div class="nav-group-label">核心主线</div>`;
+    for (const m of CORE_SCAN_ITEMS) {
+        const isActive = state.currentView === m.view;
+        html += `<button class="nav-item${isActive ? ' active' : ''}" data-view="${m.view}">
+            <span>${escHtml(m.label)}</span>
+        </button>`;
+    }
+    for (const name of state.analyzers) {
+        if (CORE_DAILY_ANALYZERS.has(name)) html += renderAnalyzerBtn(name);
     }
 
-    html += `<div class="nav-group-label">行情</div>`;
+    html += `<div class="nav-group-label">行情工具</div>`;
     for (const m of MARKET_ITEMS) {
         const isActive = state.currentView === m.view;
         html += `<button class="nav-item${isActive ? ' active' : ''}" data-view="${m.view}">
             <span>${escHtml(m.label)}</span>
         </button>`;
     }
+
+    const legacyAnalyzers = state.analyzers.filter(n => !CORE_DAILY_ANALYZERS.has(n));
+    const inLegacy = state.currentView === 'market-stage'
+        || (state.currentView === 'detail' && !CORE_DAILY_ANALYZERS.has(state.currentAnalyzer));
+    html += `<details style="margin-top:8px"${inLegacy ? ' open' : ''}>
+        <summary class="nav-group-label" style="cursor:pointer;user-select:none">辅助 / 历史工具 (${legacyAnalyzers.length + 1})</summary>`;
+    for (const name of legacyAnalyzers) {
+        html += renderAnalyzerBtn(name);
+    }
+    html += `<button class="nav-item${state.currentView === 'market-stage' ? ' active' : ''}" data-view="market-stage">
+        <span>阶段扫描 (状态描述)</span>
+    </button></details>`;
 
     nav.innerHTML = html;
     nav.querySelectorAll('.nav-item').forEach(el => {
@@ -284,8 +309,10 @@ function renderCurrentView() {
     if (state.hourlyRiseTimer) { clearTimeout(state.hourlyRiseTimer); state.hourlyRiseTimer = null; }
     if (state.fourHourRiseTimer) { clearTimeout(state.fourHourRiseTimer); state.fourHourRiseTimer = null; }
     if (state.setupTimer) { clearTimeout(state.setupTimer); state.setupTimer = null; }
+    if (state.workflowTimer) { clearTimeout(state.workflowTimer); state.workflowTimer = null; }
     switch (state.currentView) {
         case 'detail': renderDetail(state.currentAnalyzer); break;
+        case 'market-workflow': renderWorkflow(); break;
         case 'market-four-hour-rise': renderFourHourRise(); break;
         case 'market-hourly-rise': renderHourlyRise(); break;
         case 'market-setup': renderSetup(); break;
@@ -1182,6 +1209,164 @@ function renderFourHourRiseTable(r) {
         renderSidebar();
         renderCurrentView();
     }));
+}
+
+/* ===== Market: 🔥 共振工作流总览 ===== */
+const workflowApi = {
+    async dashboard() {
+        const res = await fetch('/api/workflow/dashboard');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+    },
+    async run() {
+        const res = await fetch('/api/workflow/run', { method: 'POST' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+    },
+    async sendDigest() {
+        const res = await fetch('/api/workflow/send-digest', { method: 'POST' });
+        const body = await res.json().catch(() => ({}));
+        return { ok: res.ok, ...body };
+    }
+};
+
+function renderWorkflow() {
+    const content = document.getElementById('content');
+    content.innerHTML = `
+        <div class="page-title">🔥 跨策略共振工作流</div>
+        <div class="detail-section">
+            <div class="flow-hint">
+                闭环流水线：<strong>08:15 建潜伏池</strong>（底部吸筹 + 持仓背离偏多） + <strong>每小时 :40 散户空头拥挤</strong>
+                → <strong>盘中点火扫描</strong>（放量突破 / 高位旗形 / 突破回踩 / 4h连涨）→ 命中交集即标为
+                <strong style="color:#ef4444">🔥S级共振</strong> 并即时发邮件告警（12h防重）。
+            </div>
+            <div class="market-toolbar" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+                <button class="btn-primary" id="wf-run">一键运行完整工作流</button>
+                <button class="btn-small" id="wf-refresh">刷新视图</button>
+                <button class="btn-small" id="wf-digest">发送今日早报邮件</button>
+                <span id="wf-status" class="flow-hint" style="margin:0"></span>
+            </div>
+            <div id="workflow-body" style="margin-top:12px"><div class="loading">加载工作流状态…</div></div>
+        </div>`;
+    document.getElementById('wf-run').addEventListener('click', async () => {
+        const st = document.getElementById('wf-status');
+        try {
+            const res = await workflowApi.run();
+            if (st) st.textContent = res.message || '已触发';
+            loadWorkflow(true);
+        } catch (e) {
+            if (st) st.textContent = '触发失败: ' + e.message;
+        }
+    });
+    document.getElementById('wf-refresh').addEventListener('click', () => loadWorkflow(false));
+    document.getElementById('wf-digest').addEventListener('click', async () => {
+        const st = document.getElementById('wf-status');
+        if (st) st.textContent = '正在发送早报邮件…';
+        try {
+            const res = await workflowApi.sendDigest();
+            if (st) st.textContent = (res.success ? '✅ ' : '⚠️ ') + (res.message || '');
+            loadWorkflow(false);
+        } catch (e) {
+            if (st) st.textContent = '发送失败: ' + e.message;
+        }
+    });
+    loadWorkflow(false);
+}
+
+async function loadWorkflow(fastPoll) {
+    if (state.currentView !== 'market-workflow') return;
+    if (state.workflowTimer) { clearTimeout(state.workflowTimer); state.workflowTimer = null; }
+    const box = document.getElementById('workflow-body');
+    const stEl = document.getElementById('wf-status');
+    const runBtn = document.getElementById('wf-run');
+    if (!box) return;
+    try {
+        const d = await workflowApi.dashboard();
+        if (state.currentView !== 'market-workflow') return;
+        const st = d.status || {};
+        if (runBtn) {
+            runBtn.disabled = !!st.running;
+            runBtn.textContent = st.running ? '工作流执行中…' : '一键运行完整工作流';
+        }
+        const lastRun = st.lastRunAt ? new Date(st.lastRunAt).toLocaleString('zh-CN', { hour12: false }) : '尚未完成';
+        if (stEl && !stEl.textContent.startsWith('✅') && !stEl.textContent.startsWith('⚠️')) {
+            stEl.textContent = `状态：${st.lastRunStatus || '--'} · 最近完成：${lastRun} · 早报：${st.lastDigestDate || '未发'}`;
+        }
+
+        const hits = d.confluenceHits || [];
+        const wl = d.watchlist || {};
+        const accum = wl.accumulation || [];
+        const oiLong = wl.oiLong || [];
+        const retail = wl.retailShort || [];
+        const fy = d.firstYin || [];
+
+        const renderFlowLinkRows = (rows, colsHtml) => rows.length === 0
+            ? '<div class="empty-state" style="padding:14px">暂无命中</div>'
+            : `<div class="result-table-wrap"><table class="result-table">${colsHtml}</table></div>`;
+
+        const hitTable = renderFlowLinkRows(hits, `
+            <thead><tr><th>币种</th><th>点火形态</th><th>共振来源</th><th>现价</th><th>涨跌</th><th>详情</th></tr></thead>
+            <tbody>${hits.map(h => `
+                <tr class="wf-row" data-symbol="${escHtml(h.symbol)}" style="cursor:pointer;background:rgba(220,38,38,.06)">
+                    <td><strong>${escHtml(h.symbol)}</strong></td>
+                    <td style="color:#16a34a;font-weight:600">${escHtml(h.triggerType)}</td>
+                    <td style="color:#ef4444;font-weight:600">${escHtml(h.confluenceTag)}</td>
+                    <td>${fmtNum(h.price)}</td>
+                    <td>${pctSpan((h.changePercent || 0) * 100, 2)}</td>
+                    <td style="font-size:12px;color:var(--text-dim)">${escHtml(h.detail || '')}</td>
+                </tr>`).join('')}</tbody>`);
+
+        const renderPoolTable = (items) => renderFlowLinkRows(items, `
+            <thead><tr><th>币种</th><th>现价</th><th>评分</th><th>明细 / 盯盘点火线</th></tr></thead>
+            <tbody>${items.map(it => `
+                <tr class="wf-row" data-symbol="${escHtml(it.symbol)}" style="cursor:pointer">
+                    <td><strong>${escHtml(it.symbol)}</strong></td>
+                    <td>${it.price ? fmtNum(it.price) : '--'}</td>
+                    <td>${it.score != null ? it.score : '-'}</td>
+                    <td style="font-size:12px;color:var(--text-dim)">${escHtml(it.detail || '')}</td>
+                </tr>`).join('')}</tbody>`);
+
+        const fyTable = renderFlowLinkRows(fy, `
+            <thead><tr><th>币种</th><th>入场价</th><th>见顶分</th><th>做空 / 止盈止损计划</th></tr></thead>
+            <tbody>${fy.map(c => `
+                <tr class="wf-row" data-symbol="${escHtml(c.symbol)}" style="cursor:pointer">
+                    <td><strong>${escHtml(c.symbol)}</strong></td>
+                    <td>${fmtNum(c.currentPrice)}</td>
+                    <td>${c.score != null ? c.score : '-'}</td>
+                    <td style="font-size:12px;color:var(--text-dim)">${escHtml(c.detail || '')}</td>
+                </tr>`).join('')}</tbody>`);
+
+        box.innerHTML = `
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px">
+                <div class="stat-card"><div class="stat-label">🔥 当前共振信号</div><div class="stat-value" style="color:#ef4444">${hits.length}</div></div>
+                <div class="stat-card"><div class="stat-label">底部吸筹 (72h池)</div><div class="stat-value">${accum.length}</div></div>
+                <div class="stat-card"><div class="stat-label">持仓偏多 (72h池)</div><div class="stat-value">${oiLong.length}</div></div>
+                <div class="stat-card"><div class="stat-label">空头拥挤 (1h池)</div><div class="stat-value">${retail.length}</div></div>
+                <div class="stat-card"><div class="stat-label">首阴见顶风控</div><div class="stat-value">${fy.length}</div></div>
+            </div>
+            <h4 style="margin:10px 0 6px;color:#ef4444">1. 🔥 当前共振点火信号（潜伏池 ∩ 点火器，共 ${hits.length} 条）</h4>
+            ${hitTable}
+            <h4 style="margin:16px 0 6px;color:#16a34a">2. 底部吸筹潜伏池（共 ${accum.length} 个）</h4>
+            ${renderPoolTable(accum)}
+            <h4 style="margin:16px 0 6px;color:#3b82f6">3. 持仓背离偏多池（共 ${oiLong.length} 个）</h4>
+            ${renderPoolTable(oiLong)}
+            <h4 style="margin:16px 0 6px;color:#f59e0b">4. 散户空头拥挤池（共 ${retail.length} 个）</h4>
+            ${renderPoolTable(retail)}
+            <h4 style="margin:16px 0 6px;color:#dc2626">5. 首阴日见顶风控（共 ${fy.length} 个）</h4>
+            ${fyTable}`;
+
+        box.querySelectorAll('.wf-row').forEach(tr => tr.addEventListener('click', () => {
+            state.flowSymbol = tr.dataset.symbol;
+            state.currentView = 'market-flow';
+            renderSidebar();
+            renderCurrentView();
+        }));
+
+        const interval = (st.running || fastPoll) ? 4000 : 30000;
+        state.workflowTimer = setTimeout(() => loadWorkflow(false), interval);
+    } catch (e) {
+        box.innerHTML = `<div class="error-msg">加载失败: ${escHtml(String(e.message || e))}</div>`;
+    }
 }
 
 /* ===== Market: 小时连涨 + OI 净增 ===== */

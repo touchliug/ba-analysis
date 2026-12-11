@@ -172,24 +172,44 @@ public class JdbcDataStore {
     /** 批量取多 symbol 各自最近 limit 条多空比 —— 单条 IN + 窗口函数 (同 {@link #getKlinesBatch})。 */
     public Map<String, List<LongShortRatioData>> getLongShortRatioBatch(
             List<String> symbols, String ratioType, String period, int limit) {
+        return getLongShortRatioBatch(symbols, ratioType, period, limit, 0L);
+    }
+
+    /**
+     * 同上, 但可限定 timestamp &gt;= sinceMs(传 0 表示不限定)。
+     *
+     * <p>为什么必须带下界: long_short_ratio 表每天新增 ~5 万行(4 类 × 522 币 × 24h),
+     * 不带下界时 ROW_NUMBER() 窗口函数必须把每个 symbol 全部历史行物化排序, 拖慢启动扫描数十秒。
+     */
+    public Map<String, List<LongShortRatioData>> getLongShortRatioBatch(
+            List<String> symbols, String ratioType, String period, int limit, long sinceMs) {
         Map<String, List<LongShortRatioData>> result = new HashMap<>();
         if (symbols == null || symbols.isEmpty()) return result;
+        boolean bounded = sinceMs > 0;
         for (List<String> chunk : partition(symbols, IN_CHUNK)) {
-            String sql = "SELECT * FROM (SELECT l.*, ROW_NUMBER() OVER "
-                    + "(PARTITION BY symbol ORDER BY `timestamp` DESC) rn "
-                    + "FROM long_short_ratio l WHERE ratio_type=? AND period=? "
-                    + "AND symbol IN (" + inPlaceholders(chunk.size()) + ")) t "
-                    + "WHERE t.rn <= ? ORDER BY symbol, `timestamp` ASC";
-            Object[] args = new Object[chunk.size() + 3];
-            args[0] = ratioType;
-            args[1] = period;
-            for (int i = 0; i < chunk.size(); i++) args[i + 2] = chunk.get(i);
-            args[chunk.size() + 2] = limit;
+            String sql = lsrBatchSql(chunk.size(), bounded);
+            Object[] args = new Object[chunk.size() + (bounded ? 4 : 3)];
+            int i = 0;
+            args[i++] = ratioType;
+            args[i++] = period;
+            if (bounded) args[i++] = sinceMs;
+            for (String s : chunk) args[i++] = s;
+            args[i] = limit;
             jdbc.query(sql, (RowCallbackHandler) rs ->
                     result.computeIfAbsent(rs.getString("symbol"), s -> new ArrayList<>())
                             .add(mapLsr(rs, 0)), args);
         }
         return result;
+    }
+
+    /** 批量多空比查询 SQL (包级可见以便纯逻辑测试)。 */
+    static String lsrBatchSql(int chunkSize, boolean bounded) {
+        return "SELECT * FROM (SELECT l.*, ROW_NUMBER() OVER "
+                + "(PARTITION BY symbol ORDER BY `timestamp` DESC) rn "
+                + "FROM long_short_ratio l WHERE ratio_type=? AND period=?"
+                + (bounded ? " AND `timestamp` >= ?" : "")
+                + " AND symbol IN (" + inPlaceholders(chunkSize) + ")) t "
+                + "WHERE t.rn <= ? ORDER BY symbol, `timestamp` ASC";
     }
 
     /** 全市场每个 symbol 取该 ratioType+period 的最新一条 (供 ranking 接口)。 */

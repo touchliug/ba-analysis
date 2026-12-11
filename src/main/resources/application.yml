@@ -18,8 +18,8 @@ spring:
     host: smtp.qq.com
     port: 465
     username: 739944727@qq.com
-    # QQ 邮箱 SMTP 授权码 (非登录密码)
-    password: ncluuvzlbgxnbfde
+    # QQ 邮箱 SMTP 授权码 (非登录密码, 从环境变量或外部 config/application.yml 注入)
+    password: ${MAIL_PASSWORD:}
     protocol: smtps
     default-encoding: UTF-8
     properties:
@@ -106,7 +106,7 @@ binance:
       take-profit-pct: 10.0
       stop-buffer-pct: 1.0
       max-stop-loss-pct: 15.0
-      min-score: 0
+      min-score: 55
       min-funding-rate: -0.001
       min-liquidity-usdt: 2000000
       min-risk-reward: 1.2
@@ -195,8 +195,8 @@ binance:
     hourly-scan: "0 10 * * * ?"
     # 每 4 小时整点后第 5 分钟: 等 ba-sync 在 :01 把刚收盘的 4h K 线写入库
     four-hour-alert: "0 5 0/4 * * ?"
-    # 整点后 40 分钟: 与 hourly-scan 错开, 避免两轮全市场扫描撞在一起
-    setup-scan: "0 40 * * * ?"
+    # 整点后 12 分钟: ba-sync 在 :05 写完 1h K线/OI, 紧接 hourly-scan(:10) 后扫描启动信号
+    setup-scan: "0 12 * * * ?"
 
   # 每小时扫描: 最近 N 根已收盘 1h 线连阳 + 同窗口 sum_open_interest 净增 (独立页面, 不进分析器框架)
   hourly-scan:

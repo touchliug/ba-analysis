@@ -122,6 +122,37 @@ class DataFetchServiceTest {
         assertTrue(since.getValue() >= before - margin, "since too old: " + since.getValue());
     }
 
+    @Test
+    void boundsLongShortRatioQueryByTimeAndFiltersStaleFundingRates() {
+        when(dataStore.getLongShortRatioBatch(anyList(), eq("TOP_POSITION"), eq("1h"), anyInt(), anyLong()))
+                .thenReturn(Map.of());
+        long before = System.currentTimeMillis();
+        dataFetchService.getLongShortRatioBatch(List.of("BTCUSDT"), "TOP_POSITION", "1h", 10);
+        long after = System.currentTimeMillis();
+
+        ArgumentCaptor<Long> since = ArgumentCaptor.forClass(Long.class);
+        verify(dataStore).getLongShortRatioBatch(anyList(), eq("TOP_POSITION"), eq("1h"), eq(10), since.capture());
+        long margin = 20 * 3_600_000L;
+        assertTrue(since.getValue() <= after - margin && since.getValue() >= before - margin);
+
+        // 资金费率快照新鲜度过滤: 滞后超过 2h 的旧快照剔除，2h 内及测试未填时间戳(0)保留
+        long now = System.currentTimeMillis();
+        com.ba.analyzer.model.PremiumIndexData fresh = new com.ba.analyzer.model.PremiumIndexData();
+        fresh.setSymbol("FRESHUSDT");
+        fresh.setLastFundingRate("-0.0012");
+        fresh.setTime(now - 30 * 60_000L);
+
+        com.ba.analyzer.model.PremiumIndexData stale = new com.ba.analyzer.model.PremiumIndexData();
+        stale.setSymbol("DELISTEDUSDT");
+        stale.setLastFundingRate("-0.0099");
+        stale.setTime(now - 5 * 3_600_000L);
+
+        when(dataStore.getAllPremiumIndex()).thenReturn(List.of(fresh, stale));
+        Map<String, Double> rates = dataFetchService.getLastFundingRates();
+        assertEquals(1, rates.size());
+        assertEquals(-0.0012, rates.get("FRESHUSDT"), 1e-9);
+    }
+
     private static List<KlineData> klines(int count) {
         long day = 86_400_000L;
         List<KlineData> klines = new ArrayList<>();

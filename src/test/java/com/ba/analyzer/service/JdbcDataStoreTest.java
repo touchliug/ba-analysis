@@ -49,4 +49,15 @@ class JdbcDataStoreTest {
         assertFalse(unbounded.contains(">="), unbounded);
         assertTrue(unbounded.contains("symbol IN (?,?)"), unbounded);
     }
+
+    @Test
+    void lsrBatchSqlAddsTimeLowerBoundOnlyWhenBounded() {
+        String bounded = JdbcDataStore.lsrBatchSql(2, true);
+        assertTrue(bounded.contains("`timestamp` >= ?"), bounded);
+        assertTrue(bounded.contains("symbol IN (?,?)"), bounded);
+
+        String unbounded = JdbcDataStore.lsrBatchSql(2, false);
+        assertFalse(unbounded.contains(">="), unbounded);
+        assertTrue(unbounded.contains("symbol IN (?,?)"), unbounded);
+    }
 }

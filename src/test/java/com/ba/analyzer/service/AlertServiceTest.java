@@ -63,4 +63,56 @@ class AlertServiceTest {
         assertEquals(12.0, alert.volRatio(), 1e-6, "量比应基于前24根均量计算");
         assertEquals(23 * 100_000.0 + 1_200_000.0, alert.quote24h(), 1e-2, "24h滚动成交额应保持完整");
     }
+
+    @Test
+    void oiChangeAlignsBarOpenToBarCloseSnapshots() {
+        long nowHour = (System.currentTimeMillis() / HOUR) * HOUR;
+        long lastClosedHour = nowHour - HOUR;
+
+        JdbcTemplate jdbc = new JdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> queryForList(String sql, Class<T> elementType) {
+                return (List<T>) List.of("OICOINSUSDT");
+            }
+
+            @Override
+            public void query(String sql, RowCallbackHandler rch, Object... args) {
+                try {
+                    if (sql.contains("FROM klines")) {
+                        for (int idx = 0; idx < 27; idx++) {
+                            long openTime = lastClosedHour - (26 - idx) * HOUR;
+                            ResultSet rs = mock(ResultSet.class);
+                            when(rs.getString("symbol")).thenReturn("OICOINSUSDT");
+                            when(rs.getLong("open_time")).thenReturn(openTime);
+                            when(rs.getDouble("c")).thenReturn(100.0);
+                            when(rs.getDouble("v")).thenReturn(500_000.0);
+                            rch.processRow(rs);
+                        }
+                    } else if (sql.contains("FROM open_interest")) {
+                        // lastClosedHour - 1h = 1000, lastClosedHour (open) = 1000, lastClosedHour + 1h (close) = 1200 (+20% OI)
+                        long[] ts = {lastClosedHour - HOUR, lastClosedHour, lastClosedHour + HOUR};
+                        double[] vals = {1000.0, 1000.0, 1200.0};
+                        for (int i = 0; i < ts.length; i++) {
+                            ResultSet rs = mock(ResultSet.class);
+                            when(rs.getString("symbol")).thenReturn("OICOINSUSDT");
+                            when(rs.getLong("t")).thenReturn(ts[i]);
+                            when(rs.getObject("v")).thenReturn(vals[i]);
+                            rch.processRow(rs);
+                        }
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        };
+
+        AlertService service = new AlertService(jdbc);
+        List<AlertService.Alert> alerts = service.scan(2);
+
+        assertEquals(1, alerts.size());
+        assertEquals("OI", alerts.get(0).type());
+        assertEquals(lastClosedHour, alerts.get(0).time());
+        assertEquals(0.20, alerts.get(0).oiChg1h(), 1e-6);
+    }
 }

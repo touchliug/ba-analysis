@@ -86,6 +86,8 @@ public class AnalysisScheduler {
         List<Analyzer> enabled = analyzers.stream()
                 .filter(a -> a.requiresIntradayData() == intraday)
                 .filter(Analyzer::isEnabled)
+                .sorted(java.util.Comparator.comparingInt((Analyzer a) -> "底部吸筹".equals(a.getName()) ? 0
+                        : "低位插针".equals(a.getName()) ? 1 : 2))
                 .toList();
         if (enabled.isEmpty()) {
             log.debug("No enabled {} analyzers, skipping batch", batchName);

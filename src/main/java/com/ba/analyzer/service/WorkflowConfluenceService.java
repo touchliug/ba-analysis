@@ -48,7 +48,11 @@ public class WorkflowConfluenceService {
     private static final DateTimeFormatter DATE_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(SHANGHAI);
 
-    private record Entry(long updatedAt, String detail) {
+    private record Entry(long updatedAt, double price, Integer score, String detail) {
+    }
+
+    public record WatchlistItem(String symbol, String source, double price, Integer score,
+                                String detail, long updatedAt) {
     }
 
     public record AlertItem(String symbol, String triggerType, String confluenceTag,
@@ -66,6 +70,7 @@ public class WorkflowConfluenceService {
 
     private final Object digestLock = new Object();
     private volatile String lastDigestDate = "";
+    private volatile long lastAlertSentAt = 0L;
 
     @Autowired
     public WorkflowConfluenceService(EmailNotificationService emailService, AppProperties appProperties) {
@@ -89,14 +94,16 @@ public class WorkflowConfluenceService {
             pruneExpired(accumulationPool, now, DAILY_WATCHLIST_TTL_MS);
             for (AnalysisReport.CoinAnalysis c : report.getCoins()) {
                 if (c.getSymbol() != null && !c.getSymbol().isBlank()) {
-                    accumulationPool.put(c.getSymbol(), new Entry(now, safe(c.getDetail())));
+                    accumulationPool.put(c.getSymbol(),
+                            new Entry(now, c.getCurrentPrice(), c.getScore(), safe(c.getDetail())));
                 }
             }
         } else if (SOURCE_OI_LONG.equals(type)) {
             pruneExpired(oiLongPool, now, DAILY_WATCHLIST_TTL_MS);
             for (AnalysisReport.CoinAnalysis c : report.getCoins()) {
                 if (c.getSymbol() != null && !c.getSymbol().isBlank() && "long".equalsIgnoreCase(c.getSide())) {
-                    oiLongPool.put(c.getSymbol(), new Entry(now, safe(c.getDetail())));
+                    oiLongPool.put(c.getSymbol(),
+                            new Entry(now, c.getCurrentPrice(), c.getScore(), safe(c.getDetail())));
                 }
             }
         }
@@ -109,9 +116,62 @@ public class WorkflowConfluenceService {
         if (symbols == null || symbols.isEmpty()) return;
         for (String sym : symbols) {
             if (sym != null && !sym.isBlank()) {
-                retailShortPool.put(sym, new Entry(now, ""));
+                retailShortPool.put(sym, new Entry(now, 0.0, null, ""));
             }
         }
+    }
+
+    /** 刷新每小时「散户空头拥挤」潜伏明细（4h 有效）。 */
+    public void recordRetailShortMatches(List<SetupScanService.SetupMatch> matches) {
+        long now = clock.getAsLong();
+        retailShortPool.clear();
+        if (matches == null || matches.isEmpty()) return;
+        for (SetupScanService.SetupMatch m : matches) {
+            if (m.symbol() != null && !m.symbol().isBlank()) {
+                retailShortPool.put(m.symbol(), new Entry(now, m.price(), null, safe(m.note())));
+            }
+        }
+    }
+
+    /** 返回指定潜伏池的当前有效标的快照（按评分降序 / 币种排序）。 */
+    public List<WatchlistItem> getPoolSnapshot(String source) {
+        long now = clock.getAsLong();
+        Map<String, Entry> pool;
+        long ttl;
+        if (SOURCE_ACCUMULATION.equals(source)) {
+            pool = accumulationPool;
+            ttl = DAILY_WATCHLIST_TTL_MS;
+        } else if (SOURCE_OI_LONG.equals(source)) {
+            pool = oiLongPool;
+            ttl = DAILY_WATCHLIST_TTL_MS;
+        } else if (SOURCE_RETAIL_SHORT.equals(source)) {
+            pool = retailShortPool;
+            ttl = RETAIL_WATCHLIST_TTL_MS;
+        } else {
+            return List.of();
+        }
+        List<WatchlistItem> out = new ArrayList<>();
+        for (Map.Entry<String, Entry> e : pool.entrySet()) {
+            Entry v = e.getValue();
+            if (isFresh(v, now, ttl)) {
+                out.add(new WatchlistItem(e.getKey(), source, v.price(), v.score(), v.detail(), v.updatedAt()));
+            }
+        }
+        out.sort((a, b) -> {
+            int sa = a.score() == null ? -1 : a.score();
+            int sb = b.score() == null ? -1 : b.score();
+            int cmp = Integer.compare(sb, sa);
+            return cmp != 0 ? cmp : a.symbol().compareTo(b.symbol());
+        });
+        return out;
+    }
+
+    public String getLastDigestDate() {
+        return lastDigestDate;
+    }
+
+    public long getLastAlertSentAt() {
+        return lastAlertSentAt;
     }
 
     // ======================== 2. 共振查询 ========================
@@ -163,11 +223,14 @@ public class WorkflowConfluenceService {
         }
 
         List<AlertItem> items = new ArrayList<>(toNotify.values());
-        String subject = String.format("[ba-analysis] 🔥S级共振点火告警：共 %d 个潜伏池币种启动 (%s)",
+        boolean btcCrash = items.stream().anyMatch(i -> i.note() != null && i.note().contains("⚠️大盘急跌"));
+        String subject = String.format("[ba-analysis] %s🔥S级共振点火告警：共 %d 个潜伏池币种启动 (%s)",
+                btcCrash ? "[⚠️大盘急跌慎追] " : "",
                 items.size(), TIME_FMT.format(Instant.ofEpochMilli(now)));
-        String html = buildConfluenceAlertHtml(items, now);
+        String html = buildConfluenceAlertHtml(items, now, btcCrash);
         EmailNotificationService.SendOutcome outcome = emailService.sendHtmlEmail(subject, html, "S-tier confluence");
         if (outcome.success()) {
+            lastAlertSentAt = now;
             for (AlertItem item : items) {
                 lastConfluenceAlertAt.put(item.symbol(), now);
             }
@@ -204,8 +267,21 @@ public class WorkflowConfluenceService {
      * 每日日线批次跑完后，汇总「底部吸筹 + 持仓背离(偏多) + 首阴日(见顶风控)」发送早报邮件（按北京日期每日防重）。
      */
     public EmailNotificationService.SendOutcome sendDailyMorningDigest(Map<String, AnalysisReport> dailyReports) {
-        if (dailyReports == null || dailyReports.isEmpty() || !isMailAlertEnabled()) {
-            return new EmailNotificationService.SendOutcome(false, "早报邮件未开启或无日线报告");
+        return sendMorningDigestInternal(dailyReports, true);
+    }
+
+    /** 手动发送今日早报汇总邮件（供前端按钮测试或重发，不受每日防重限制）。 */
+    public EmailNotificationService.SendOutcome sendManualMorningDigest(Map<String, AnalysisReport> dailyReports) {
+        return sendMorningDigestInternal(dailyReports, false);
+    }
+
+    private EmailNotificationService.SendOutcome sendMorningDigestInternal(
+            Map<String, AnalysisReport> dailyReports, boolean enforceScheduleRules) {
+        if (dailyReports == null || dailyReports.isEmpty()) {
+            return new EmailNotificationService.SendOutcome(false, "暂无日线报告，请先点击「一键运行完整工作流」");
+        }
+        if (enforceScheduleRules && !isMailAlertEnabled()) {
+            return new EmailNotificationService.SendOutcome(false, "早报邮件未开启");
         }
         AnalysisReport accum = dailyReports.get(SOURCE_ACCUMULATION);
         AnalysisReport oiDiv = dailyReports.get(SOURCE_OI_LONG);
@@ -221,7 +297,7 @@ public class WorkflowConfluenceService {
         long now = clock.getAsLong();
         String today = DATE_FMT.format(Instant.ofEpochMilli(now));
         synchronized (digestLock) {
-            if (today.equals(lastDigestDate)) {
+            if (enforceScheduleRules && today.equals(lastDigestDate)) {
                 log.info("Daily morning digest already sent for {}, skipping duplicate", today);
                 return new EmailNotificationService.SendOutcome(false, "今日早报已发送");
             }
@@ -253,9 +329,17 @@ public class WorkflowConfluenceService {
     }
 
     static String buildConfluenceAlertHtml(List<AlertItem> items, long now) {
+        return buildConfluenceAlertHtml(items, now, false);
+    }
+
+    static String buildConfluenceAlertHtml(List<AlertItem> items, long now, boolean btcCrash) {
         StringBuilder sb = new StringBuilder(2048);
         sb.append("<div style=\"font-family:Arial,sans-serif;font-size:13px;color:#222;\">");
         sb.append("<h3 style=\"margin:0 0 8px 0;color:#dc2626;\">🔥 S级共振点火告警（潜伏池 + 盘中启动）</h3>");
+        if (btcCrash) {
+            sb.append("<p style=\"padding:8px 10px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-weight:bold;border-radius:4px;\">")
+              .append("⚠️ 风险提示：当前 BTC 正处于急跌状态（1h≤-2.5% 或 24h≤-6%），逆势突破假突破概率较高，务必严控仓位或等待企稳后再进场。</p>");
+        }
         sb.append("<p style=\"margin:4px 0;color:#555;\">触发时间（北京时间）：<strong>")
           .append(TIME_FMT.format(Instant.ofEpochMilli(now)))
           .append("</strong> · 命中数量：<strong>").append(items.size()).append("</strong>（同一币种 12h 内不重复提醒）</p>");

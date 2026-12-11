@@ -202,4 +202,27 @@ class MarketControllerTest {
         assertNull(p.get("topPos"));   // 多空比未同步 -> null
         assertEquals(1.2, (Double) p.get("close"), 1e-9);
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void flowAlignsClosedCandleWithEndOfBarSnapshotAtNextBucket() {
+        long h = 3_600_000L;
+        long t0 = 500_000 * h; // 整点 10:00
+        when(store.getKlines("XUSDT", "1h", 5))
+                .thenReturn(List.of(kline(t0, "1.5", "2000", "1200")));
+        // 10:00 开盘旧 OI=100, 11:00 收盘新 OI=180 -> 10:00~11:00 K线的收盘价应匹配 11:00 (bucket+1) 的新 OI=180
+        when(store.getOpenInterestHistory("XUSDT", "1h", 5))
+                .thenReturn(List.of(oi(t0, "100", "150"), oi(t0 + h, "180", "270")));
+        LongShortRatioData r0 = lsr("XUSDT", 1.1);
+        r0.setTimestamp(t0);
+        LongShortRatioData r1 = lsr("XUSDT", 1.6);
+        r1.setTimestamp(t0 + h);
+        when(store.getLongShortRatio("XUSDT", "TOP_POSITION", "1h", 5))
+                .thenReturn(List.of(r0, r1));
+
+        ResponseEntity<Map<String, Object>> resp = controller.flow("XUSDT", "1h", 5);
+        Map<String, Object> p = ((List<Map<String, Object>>) resp.getBody().get("points")).get(0);
+        assertEquals(180.0, (Double) p.get("oiCoin"), 1e-9);
+        assertEquals(1.6, (Double) p.get("topPos"), 1e-9);
+    }
 }

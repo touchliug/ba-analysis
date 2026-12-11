@@ -99,11 +99,13 @@ public class DataFetchService {
         };
     }
 
-    /** 批量读多空比 (供分析器)。缺失不放入 map; 覆盖率 <90% 时打 warn。 */
+    /** 批量读多空比 (供分析器)。带时间下界避免窗口函数全表物化; 覆盖率 <90% 时打 warn。 */
     public Map<String, List<LongShortRatioData>> getLongShortRatioBatch(
             List<String> symbols, String ratioType, String period, int limit) {
+        if (symbols == null || symbols.isEmpty()) return Map.of();
+        long since = System.currentTimeMillis() - (long) (limit + 10) * intervalMillis(period);
         Map<String, List<LongShortRatioData>> stored =
-                dataStore.getLongShortRatioBatch(symbols, ratioType, period, limit);
+                dataStore.getLongShortRatioBatch(symbols, ratioType, period, limit, since);
         if (stored.size() < symbols.size() * 0.9) {
             log.warn("DB has {} LSR for only {}/{} symbols; sync service may be behind",
                     ratioType, stored.size(), symbols.size());
@@ -111,11 +113,15 @@ public class DataFetchService {
         return stored;
     }
 
-    /** 各合约最新资金费率 (premium_index 快照, 小数形式如 0.0001 = 0.01%)。 */
+    /** 各合约最新资金费率 (premium_index 快照, 小数形式如 0.0001 = 0.01%; 自动剔除滞后 >2h 的陈旧下架合约快照)。 */
     public Map<String, Double> getLastFundingRates() {
+        long now = System.currentTimeMillis();
+        long maxStaleMs = 2 * HOUR_MS;
         Map<String, Double> rates = new HashMap<>();
         for (PremiumIndexData p : dataStore.getAllPremiumIndex()) {
-            if (p.getSymbol() != null) rates.put(p.getSymbol(), p.getLastFundingRateNum());
+            if (p.getSymbol() == null) continue;
+            if (p.getTime() > 0 && now - p.getTime() > maxStaleMs) continue;
+            rates.put(p.getSymbol(), p.getLastFundingRateNum());
         }
         return rates;
     }
@@ -125,9 +131,9 @@ public class DataFetchService {
         for (Map.Entry<String, List<KlineData>> entry : klineMap.entrySet()) {
             List<KlineData> klines = entry.getValue();
             if (klines.size() <= period) {
-                result.put(entry.getKey(), klines);
+                result.put(entry.getKey(), List.copyOf(klines));
             } else {
-                result.put(entry.getKey(), klines.subList(klines.size() - period, klines.size()));
+                result.put(entry.getKey(), List.copyOf(klines.subList(klines.size() - period, klines.size())));
             }
         }
         return result;

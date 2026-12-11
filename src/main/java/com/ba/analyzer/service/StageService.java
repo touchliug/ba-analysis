@@ -294,8 +294,10 @@ public class StageService {
     /** 冷加载单飞: 过期瞬间只允许一个线程查库, 其余线程等待并复用结果。 */
     private final Object seriesLock = new Object();
 
-    /** 启动后异步预热：冷加载约 20s，预热后第一个用户请求就是热的。 */
-    @jakarta.annotation.PostConstruct
+    /**
+     * 按需懒加载: 已关闭启动自动预热(@PostConstruct), 避免无预测力的阶段扫描在每次启动时占用 MySQL 30+ 秒。
+     * 用户实际点开「阶段扫描」或「选币」页面时再由 {@link #load()} 单飞加载并缓存 60 秒。
+     */
     void warmUp() {
         Thread t = new Thread(() -> {
             try {

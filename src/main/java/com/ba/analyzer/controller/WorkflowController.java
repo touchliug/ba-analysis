@@ -3,6 +3,7 @@ package com.ba.analyzer.controller;
 import com.ba.analyzer.analysis.Analyzer;
 import com.ba.analyzer.model.AnalysisReport;
 import com.ba.analyzer.scheduler.AnalysisScheduler;
+import com.ba.analyzer.service.EmailLogService;
 import com.ba.analyzer.service.EmailNotificationService;
 import com.ba.analyzer.service.FourHourRiseAlertService;
 import com.ba.analyzer.service.SetupScanService;
@@ -14,8 +15,10 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
@@ -47,6 +50,7 @@ public class WorkflowController {
     private final FourHourRiseAlertService fourHourRiseAlertService;
     private final WorkflowConfluenceService workflowConfluenceService;
     private final EmailNotificationService emailService;
+    private final EmailLogService emailLogService;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile long lastRunAt = 0L;
@@ -127,6 +131,20 @@ public class WorkflowController {
                 workflowConfluenceService.sendManualMorningDigest(analysisScheduler.getLatestReports());
         return ResponseEntity.status(outcome.success() ? 200 : 400)
                 .body(Map.of("success", outcome.success(), "message", outcome.message()));
+    }
+
+    @GetMapping("/email-logs")
+    public ResponseEntity<List<EmailLogService.LogSummary>> emailLogs(
+            @RequestParam(required = false) String scene,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(defaultValue = "50") int limit) {
+        return ResponseEntity.ok(emailLogService.list(scene, keyword, limit));
+    }
+
+    @GetMapping("/email-logs/{batchNo}")
+    public ResponseEntity<EmailLogService.LogDetail> emailLogDetail(@PathVariable String batchNo) {
+        EmailLogService.LogDetail detail = emailLogService.detail(batchNo);
+        return detail == null ? ResponseEntity.notFound().build() : ResponseEntity.ok(detail);
     }
 
     private void runWorkflowInternal(boolean notifyConfluence) {

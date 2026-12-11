@@ -228,7 +228,9 @@ public class WorkflowConfluenceService {
                 btcCrash ? "[⚠️大盘急跌慎追] " : "",
                 items.size(), TIME_FMT.format(Instant.ofEpochMilli(now)));
         String html = buildConfluenceAlertHtml(items, now, btcCrash);
-        EmailNotificationService.SendOutcome outcome = emailService.sendHtmlEmail(subject, html, "S-tier confluence");
+        EmailNotificationService.SendOutcome outcome =
+                emailService.sendHtmlEmail(subject, html, "S级共振告警",
+                        items.stream().map(AlertItem::symbol).toList(), items.size());
         if (outcome.success()) {
             lastAlertSentAt = now;
             for (AlertItem item : items) {
@@ -304,7 +306,17 @@ public class WorkflowConfluenceService {
             String subject = String.format("[ba-analysis] 每日早报(%s)：底部吸筹%d · 持仓偏多%d · 首阴风控%d",
                     today, accumCount, oiLongs.size(), firstYinCount);
             String html = buildMorningDigestHtml(today, accum, oiLongs, firstYin);
-            EmailNotificationService.SendOutcome outcome = emailService.sendHtmlEmail(subject, html, "daily morning digest");
+            Set<String> allSyms = new LinkedHashSet<>();
+            if (accum != null && accum.getCoins() != null) {
+                accum.getCoins().forEach(c -> { if (c.getSymbol() != null) allSyms.add(c.getSymbol()); });
+            }
+            oiLongs.forEach(c -> { if (c.getSymbol() != null) allSyms.add(c.getSymbol()); });
+            if (firstYin != null && firstYin.getCoins() != null) {
+                firstYin.getCoins().forEach(c -> { if (c.getSymbol() != null) allSyms.add(c.getSymbol()); });
+            }
+            int totalMatched = accumCount + oiLongs.size() + firstYinCount;
+            EmailNotificationService.SendOutcome outcome = emailService.sendHtmlEmail(
+                    subject, html, "每日早报", new ArrayList<>(allSyms), totalMatched);
             if (outcome.success()) {
                 lastDigestDate = today;
             }

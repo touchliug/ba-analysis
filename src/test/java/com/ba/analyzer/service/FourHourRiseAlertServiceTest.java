@@ -197,26 +197,26 @@ class FourHourRiseAlertServiceTest {
                 .thenReturn(Map.of("BTCUSDT", btc));
 
         // 1) 首次发信失败 -> lastEmailedWindowEnd 不推进，下次仍可重试
-        when(emailService.sendFourHourRiseEmail(anyString(), anyString()))
+        when(emailService.sendFourHourRiseEmail(anyString(), anyString(), anyList(), anyInt()))
                 .thenReturn(new EmailNotificationService.SendOutcome(false, "发送失败: timeout"));
         service.runScheduledScanAndAlert();
-        verify(emailService, times(1)).sendFourHourRiseEmail(anyString(), anyString());
+        verify(emailService, times(1)).sendFourHourRiseEmail(anyString(), anyString(), anyList(), anyInt());
 
         // 2) 同窗口重试成功 -> lastEmailedWindowEnd 更新
-        when(emailService.sendFourHourRiseEmail(anyString(), anyString()))
+        when(emailService.sendFourHourRiseEmail(anyString(), anyString(), anyList(), anyInt()))
                 .thenReturn(new EmailNotificationService.SendOutcome(true, "已发送"));
         service.runScheduledScanAndAlert();
-        verify(emailService, times(2)).sendFourHourRiseEmail(anyString(), anyString());
+        verify(emailService, times(2)).sendFourHourRiseEmail(anyString(), anyString(), anyList(), anyInt());
 
         // 3) 同窗口第 3 次运行 -> 防重跳过，不再发信
         service.runScheduledScanAndAlert();
-        verify(emailService, times(2)).sendFourHourRiseEmail(anyString(), anyString());
+        verify(emailService, times(2)).sendFourHourRiseEmail(anyString(), anyString(), anyList(), anyInt());
 
         // 4) 下一个 4h 窗口 (t0 收盘，时钟到 t0 + 4h + 5m) -> 再次发信
         btc.add(bar(t0, 110, 120, 2_000_000));
         clock.set(t0 + FOUR_HOUR_MS + 5 * 60_000L);
         service.runScheduledScanAndAlert();
-        verify(emailService, times(3)).sendFourHourRiseEmail(anyString(), anyString());
+        verify(emailService, times(3)).sendFourHourRiseEmail(anyString(), anyString(), anyList(), anyInt());
     }
 
     @Test
@@ -228,7 +228,7 @@ class FourHourRiseAlertServiceTest {
                         bar(t0 - 2 * FOUR_HOUR_MS, 10.0, 12.0, 15_000_000),
                         bar(t0 - 1 * FOUR_HOUR_MS, 12.0, 15.0, 25_000_000))
         ));
-        when(emailService.sendFourHourRiseEmail(anyString(), anyString()))
+        when(emailService.sendFourHourRiseEmail(anyString(), anyString(), anyList(), anyInt()))
                 .thenReturn(new EmailNotificationService.SendOutcome(true, "已发送至 1 个收件人"));
 
         EmailNotificationService.SendOutcome outcome = service.sendManualAlertEmail(2);
@@ -236,7 +236,7 @@ class FourHourRiseAlertServiceTest {
         assertThat(outcome.success()).isTrue();
         ArgumentCaptor<String> subject = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> html = ArgumentCaptor.forClass(String.class);
-        verify(emailService).sendFourHourRiseEmail(subject.capture(), html.capture());
+        verify(emailService).sendFourHourRiseEmail(subject.capture(), html.capture(), eq(List.of("EVAAUSDT")), eq(1));
         assertThat(subject.getValue()).contains("4h K线连涨告警").contains("1 个合约");
         assertThat(html.getValue()).contains("EVAAUSDT").contains("+50.00%").contains("+20.00%").contains("+25.00%");
     }
@@ -272,7 +272,7 @@ class FourHourRiseAlertServiceTest {
                     bar(t0 - 2 * FOUR_HOUR_MS, 100, 105, 1_000_000),
                     bar(t0 - 1 * FOUR_HOUR_MS, 105, 110, 1_000_000)));
         });
-        when(emailService.sendFourHourRiseEmail(anyString(), anyString()))
+        when(emailService.sendFourHourRiseEmail(anyString(), anyString(), anyList(), anyInt()))
                 .thenReturn(new EmailNotificationService.SendOutcome(true, "已发送"));
 
         Thread scheduled1 = new Thread(() -> service.runScheduledScanAndAlert());
@@ -289,7 +289,7 @@ class FourHourRiseAlertServiceTest {
         manualRefresh.join();
         scheduled2.join();
 
-        verify(emailService, times(1)).sendFourHourRiseEmail(anyString(), anyString());
+        verify(emailService, times(1)).sendFourHourRiseEmail(anyString(), anyString(), anyList(), anyInt());
     }
 
     @Test

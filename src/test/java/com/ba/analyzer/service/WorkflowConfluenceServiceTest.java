@@ -12,7 +12,10 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -35,7 +38,7 @@ class WorkflowConfluenceServiceTest {
         // 2026-12-10 08:15 Beijing = 2026-12-10 00:15 UTC
         clock = new AtomicLong(1_796_861_700_000L);
         service = new WorkflowConfluenceService(emailService, props, clock::get);
-        when(emailService.sendHtmlEmail(anyString(), anyString(), anyString()))
+        when(emailService.sendHtmlEmail(anyString(), anyString(), anyString(), anyList(), anyInt()))
                 .thenReturn(new EmailNotificationService.SendOutcome(true, "已发送"));
     }
 
@@ -81,19 +84,20 @@ class WorkflowConfluenceServiceTest {
         assertThat(service.notifySetupConfluenceIfAny(scanResults).success()).isTrue();
         ArgumentCaptor<String> subject = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> html = ArgumentCaptor.forClass(String.class);
-        verify(emailService, times(1)).sendHtmlEmail(subject.capture(), html.capture(), anyString());
+        verify(emailService, times(1)).sendHtmlEmail(
+                subject.capture(), html.capture(), eq("S级共振告警"), eq(List.of("ZETAUSDT")), eq(1));
         assertThat(subject.getValue()).contains("🔥S级共振点火告警").contains("1 个");
         assertThat(html.getValue()).contains("ZETAUSDT").contains("放量突破").contains("底部吸筹+空头拥挤");
 
         // 6 小时后同一币再次触发 -> 12h 内防重跳过
         clock.addAndGet(6 * HOUR);
         assertThat(service.notifySetupConfluenceIfAny(scanResults).success()).isFalse();
-        verify(emailService, times(1)).sendHtmlEmail(anyString(), anyString(), anyString());
+        verify(emailService, times(1)).sendHtmlEmail(anyString(), anyString(), anyString(), anyList(), anyInt());
 
         // 13 小时后再次触发 -> 允许重新告警
         clock.addAndGet(7 * HOUR);
         assertThat(service.notifySetupConfluenceIfAny(scanResults).success()).isTrue();
-        verify(emailService, times(2)).sendHtmlEmail(anyString(), anyString(), anyString());
+        verify(emailService, times(2)).sendHtmlEmail(anyString(), anyString(), anyString(), anyList(), anyInt());
     }
 
     @Test
@@ -113,17 +117,18 @@ class WorkflowConfluenceServiceTest {
         assertThat(service.sendDailyMorningDigest(reports).success()).isTrue();
         ArgumentCaptor<String> subject = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> html = ArgumentCaptor.forClass(String.class);
-        verify(emailService, times(1)).sendHtmlEmail(subject.capture(), html.capture(), anyString());
+        verify(emailService, times(1)).sendHtmlEmail(
+                subject.capture(), html.capture(), eq("每日早报"), eq(List.of("EVAAUSDT", "TOPPEDUSDT")), eq(2));
         assertThat(subject.getValue()).contains("每日早报").contains("底部吸筹1").contains("首阴风控1");
         assertThat(html.getValue()).contains("EVAAUSDT").contains("TOPPEDUSDT");
 
         // 同日重跑不重复发早报
         assertThat(service.sendDailyMorningDigest(reports).success()).isFalse();
-        verify(emailService, times(1)).sendHtmlEmail(anyString(), anyString(), anyString());
+        verify(emailService, times(1)).sendHtmlEmail(anyString(), anyString(), anyString(), anyList(), anyInt());
 
         // 次日允许再次发送
         clock.addAndGet(24 * HOUR);
         assertThat(service.sendDailyMorningDigest(reports).success()).isTrue();
-        verify(emailService, times(2)).sendHtmlEmail(anyString(), anyString(), anyString());
+        verify(emailService, times(2)).sendHtmlEmail(anyString(), anyString(), anyString(), anyList(), anyInt());
     }
 }

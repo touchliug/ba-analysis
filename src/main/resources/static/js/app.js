@@ -182,7 +182,8 @@ const CORE_SCAN_ITEMS = [
     { view: 'market-workflow', label: '核心工作流' },
     { view: 'market-setup', label: '启动扫描' },
     { view: 'market-four-hour-rise', label: '4h连涨告警' },
-    { view: 'market-hourly-rise', label: '小时连涨OI增' }
+    { view: 'market-hourly-rise', label: '小时连涨OI增' },
+    { view: 'market-email-logs', label: '推送记录' }
 ];
 const CORE_DAILY_ANALYZERS = new Set(['底部吸筹', '持仓背离', '首阴日']);
 const MARKET_ITEMS = [
@@ -313,6 +314,7 @@ function renderCurrentView() {
     switch (state.currentView) {
         case 'detail': renderDetail(state.currentAnalyzer); break;
         case 'market-workflow': renderWorkflow(); break;
+        case 'market-email-logs': renderEmailLogs(); break;
         case 'market-four-hour-rise': renderFourHourRise(); break;
         case 'market-hourly-rise': renderHourlyRise(); break;
         case 'market-setup': renderSetup(); break;
@@ -1227,8 +1229,117 @@ const workflowApi = {
         const res = await fetch('/api/workflow/send-digest', { method: 'POST' });
         const body = await res.json().catch(() => ({}));
         return { ok: res.ok, ...body };
+    },
+    async emailLogs(scene, keyword, limit) {
+        const q = new URLSearchParams();
+        if (scene && scene !== 'ALL') q.set('scene', scene);
+        if (keyword) q.set('keyword', keyword);
+        q.set('limit', String(limit || 50));
+        const res = await fetch(`/api/workflow/email-logs?${q.toString()}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+    },
+    async emailLogDetail(batchNo) {
+        const res = await fetch(`/api/workflow/email-logs/${encodeURIComponent(batchNo)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
     }
 };
+
+/* ===== Market: 邮件推送记录 & 回溯查询 ===== */
+function renderEmailLogs() {
+    const content = document.getElementById('content');
+    content.innerHTML = `
+        <div class="page-title">邮件推送记录（回溯存档）</div>
+        <div class="detail-section">
+            <div class="flow-hint">
+                每次发送的告警与早报邮件均已自动落库并分配唯一<strong>回溯标号</strong>（如 <code>SC-</code> 共振、<code>4H-</code> 连涨、<code>DY-</code> 早报），
+                支持按标号或币种检索，点击任意行可预览原始推送内容。
+            </div>
+            <div class="market-toolbar" style="margin-top:10px">
+                <label class="toolbar-label">场景</label>
+                <select id="el-scene" class="toolbar-select">
+                    <option value="ALL">全部</option>
+                    <option value="S级共振告警">S级共振告警</option>
+                    <option value="4h连涨告警">4h连涨告警</option>
+                    <option value="每日早报">每日早报</option>
+                </select>
+                <input type="text" id="el-keyword" class="toolbar-input wide" placeholder="搜索标号 / 币种 / 标题">
+                <button class="btn-primary" id="el-go">查询</button>
+            </div>
+            <div id="email-log-list"><div class="loading">加载推送记录…</div></div>
+        </div>
+        <div id="email-log-preview" class="detail-section" style="display:none"></div>`;
+    document.getElementById('el-go').addEventListener('click', loadEmailLogs);
+    document.getElementById('el-scene').addEventListener('change', loadEmailLogs);
+    document.getElementById('el-keyword').addEventListener('keydown', e => {
+        if (e.key === 'Enter') loadEmailLogs();
+    });
+    loadEmailLogs();
+}
+
+async function loadEmailLogs() {
+    if (state.currentView !== 'market-email-logs') return;
+    const box = document.getElementById('email-log-list');
+    if (!box) return;
+    const scene = document.getElementById('el-scene')?.value || 'ALL';
+    const keyword = document.getElementById('el-keyword')?.value.trim() || '';
+    try {
+        const rows = await workflowApi.emailLogs(scene, keyword, 100);
+        if (state.currentView !== 'market-email-logs') return;
+        if (!rows || rows.length === 0) {
+            box.innerHTML = '<div class="empty-state">暂无匹配的推送记录（触发邮件发送后会自动记录到这里）</div>';
+            return;
+        }
+        const trs = rows.map(r => {
+            const timeStr = new Date(r.createdAt).toLocaleString('zh-CN', { hour12: false });
+            const statusHtml = r.success
+                ? '<span class="positive">成功</span>'
+                : '<span class="negative">失败</span>';
+            const syms = r.symbols ? (r.symbols.length > 60 ? r.symbols.slice(0, 60) + '…' : r.symbols) : '--';
+            return `<tr class="el-row" data-batch="${escHtml(r.batchNo)}" style="cursor:pointer">
+                <td><code>${escHtml(r.batchNo)}</code></td>
+                <td>${escHtml(r.scene)}</td>
+                <td>${r.matchedCount}</td>
+                <td class="wf-note-dim">${escHtml(syms)}</td>
+                <td>${statusHtml}</td>
+                <td>${escHtml(r.subject)}</td>
+                <td>${timeStr}</td>
+            </tr>`;
+        }).join('');
+        box.innerHTML = `<div class="result-table-wrap"><table class="result-table">
+            <thead><tr><th>回溯标号</th><th>场景</th><th>命中数</th><th>涉及币种</th><th>状态</th><th>邮件标题</th><th>推送时间</th></tr></thead>
+            <tbody>${trs}</tbody></table></div>`;
+        box.querySelectorAll('.el-row').forEach(tr => tr.addEventListener('click', () => loadEmailLogDetail(tr.dataset.batch)));
+    } catch (e) {
+        box.innerHTML = `<div class="error-msg">加载失败: ${escHtml(String(e.message || e))}</div>`;
+    }
+}
+
+async function loadEmailLogDetail(batchNo) {
+    const preview = document.getElementById('email-log-preview');
+    if (!preview) return;
+    preview.style.display = '';
+    preview.innerHTML = '<div class="loading">加载邮件正文…</div>';
+    try {
+        const d = await workflowApi.emailLogDetail(batchNo);
+        const timeStr = new Date(d.createdAt).toLocaleString('zh-CN', { hour12: false });
+        preview.innerHTML = `
+            <div class="detail-title">标号 ${escHtml(d.batchNo)} · ${escHtml(d.scene)}</div>
+            <div class="flow-hint">
+                <strong>推送时间：</strong>${timeStr} ·
+                <strong>收件人：</strong>${escHtml(d.recipients || '--')} ·
+                <strong>状态：</strong>${escHtml(d.sendMessage || '')}<br>
+                <strong>涉及币种 (${d.matchedCount})：</strong><code>${escHtml(d.symbols || '无')}</code>
+            </div>
+            <iframe id="el-iframe" sandbox="" style="width:100%;min-height:420px;border:1px solid var(--border);border-radius:4px;background:#fff;"></iframe>`;
+        const iframe = document.getElementById('el-iframe');
+        if (iframe) iframe.srcdoc = d.htmlBody || '<p>无正文</p>';
+        preview.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (e) {
+        preview.innerHTML = `<div class="error-msg">读取详情失败: ${escHtml(String(e.message || e))}</div>`;
+    }
+}
 
 function renderWorkflow() {
     const content = document.getElementById('content');

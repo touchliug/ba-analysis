@@ -415,8 +415,10 @@ public class FourHourRiseAlertService {
                 return withCurrentMailStatus(result);
             }
 
+            List<String> syms = result.matches().stream().map(Match::symbol).toList();
             EmailNotificationService.SendOutcome outcome =
-                    emailService.sendFourHourRiseEmail(buildEmailSubject(result), buildEmailHtml(result));
+                    emailService.sendFourHourRiseEmail(buildEmailSubject(result), buildEmailHtml(result),
+                            syms, result.matchedCount());
             if (outcome.success()) {
                 long sentAt = clock.getAsLong();
                 String msg = String.format("已发送 (%s, %d个合约)",
@@ -444,8 +446,10 @@ public class FourHourRiseAlertService {
                 slots.computeIfPresent(n, (k, cur) -> withCurrentMailStatus(cur));
                 return new EmailNotificationService.SendOutcome(false, reason);
             }
+            List<String> syms = result.matches().stream().map(Match::symbol).toList();
             EmailNotificationService.SendOutcome outcome =
-                    emailService.sendFourHourRiseEmail(buildEmailSubject(result), buildEmailHtml(result));
+                    emailService.sendFourHourRiseEmail(buildEmailSubject(result), buildEmailHtml(result),
+                            syms, result.matchedCount());
             if (outcome.success()) {
                 long sentAt = clock.getAsLong();
                 long newWindowEnd = Math.max(curState.lastEmailedWindowEnd(), result.windowEnd());

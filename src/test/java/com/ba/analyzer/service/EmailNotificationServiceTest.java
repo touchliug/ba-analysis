@@ -86,4 +86,39 @@ class EmailNotificationServiceTest {
         assertFalse(outcome.success());
         assertTrue(outcome.message().contains("535 auth failed"));
     }
+
+    @Test
+    void recordsEmailWithBatchNoWhenEmailLogServiceIsPresent() throws Exception {
+        JavaMailSender sender = mock(JavaMailSender.class);
+        MimeMessage mime = new MimeMessage(Session.getDefaultInstance(new Properties()));
+        when(sender.createMimeMessage()).thenReturn(mime);
+
+        EmailLogService logSvc = new EmailLogService(
+                mock(org.springframework.jdbc.core.JdbcTemplate.class), () -> 1_796_957_100_000L);
+        EmailLogService spyLog = org.mockito.Mockito.spy(logSvc);
+
+        AppProperties props = new AppProperties();
+        props.getFourHourAlert().getMail().setTo("dest@qq.com");
+        EmailNotificationService svc =
+                new EmailNotificationService(providerOf(sender), props, "bot@qq.com", spyLog);
+
+        EmailNotificationService.SendOutcome outcome = svc.sendFourHourRiseEmail(
+                "[ba-analysis] 4h告警", "<div><table><tr><td>ZETAUSDT</td></tr></table></div>",
+                java.util.List.of("ZETAUSDT"), 1);
+
+        assertTrue(outcome.success());
+        assertTrue(outcome.message().contains("4H-20261211-104500-01"));
+        String body = (String) mime.getContent();
+        assertTrue(body.contains("4H-20261211-104500-01"));
+        verify(spyLog).record(
+                org.mockito.ArgumentMatchers.eq("4H-20261211-104500-01"),
+                org.mockito.ArgumentMatchers.eq("4h连涨告警"),
+                org.mockito.ArgumentMatchers.eq("[ba-analysis] 4h告警"),
+                org.mockito.ArgumentMatchers.eq("dest@qq.com"),
+                org.mockito.ArgumentMatchers.eq(java.util.List.of("ZETAUSDT")),
+                org.mockito.ArgumentMatchers.eq(1),
+                org.mockito.ArgumentMatchers.eq(true),
+                org.mockito.ArgumentMatchers.contains("4H-20261211-104500-01"),
+                org.mockito.ArgumentMatchers.contains("回溯标号"));
+    }
 }

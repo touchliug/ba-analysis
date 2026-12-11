@@ -312,6 +312,7 @@ public class AppProperties {
         private FlagBreakoutConfig flagBreakout = new FlagBreakoutConfig();
         private PullbackConfirmConfig pullbackConfirm = new PullbackConfirmConfig();
         private RetailShortConfig retailShort = new RetailShortConfig();
+        private SuddenSurgeConfig suddenSurge = new SuddenSurgeConfig();
     }
 
     /** 流动性门槛: 24h 成交额太小的币, 技术形态没有交易意义 (几万美元就能插针)。 */
@@ -403,6 +404,18 @@ public class AppProperties {
         private double maxPriceDrop24hPercent = 8.0;
         /** 近 6h 最大允许跌幅 (%), 要求短期价格止跌企稳而非正在加速破位。 */
         private double maxPriceDrop6hPercent = 3.0;
+    }
+
+    /** 突发异动快报: 非潜伏池币种若出现单根 1h 剧烈放量暴涨突破，独立发送快报邮件。 */
+    @Data
+    public static class SuddenSurgeConfig {
+        private boolean enabled = true;
+        /** 触发根 1h 涨幅下限 (%)。 */
+        private double minChangePercent = 15.0;
+        /** 触发根成交额 / 基准均量倍数下限。 */
+        private double minVolumeMultiple = 15.0;
+        /** 24h 成交额下限 (USDT)。 */
+        private double minQuoteVolume24h = 3_000_000;
     }
 
     @Data

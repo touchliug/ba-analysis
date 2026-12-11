@@ -67,6 +67,7 @@ public class WorkflowConfluenceService {
     private final Map<String, Entry> oiLongPool = new ConcurrentHashMap<>();
     private final Map<String, Entry> retailShortPool = new ConcurrentHashMap<>();
     private final Map<String, Long> lastConfluenceAlertAt = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastSuddenSurgeAlertAt = new ConcurrentHashMap<>();
 
     private final Object digestLock = new Object();
     private volatile String lastDigestDate = "";
@@ -211,7 +212,7 @@ public class WorkflowConfluenceService {
             return new EmailNotificationService.SendOutcome(false, "邮件未开启或无扫描结果");
         }
         long now = clock.getAsLong();
-        pruneAlertCooldown(now);
+        pruneCooldown(lastConfluenceAlertAt, now);
 
         Map<String, AlertItem> toNotify = new LinkedHashMap<>();
         collectConfluenceItems(scanResults.get(SetupScanService.TYPE_VOLUME_SPIKE), "放量突破", now, toNotify);
@@ -235,6 +236,61 @@ public class WorkflowConfluenceService {
             lastAlertSentAt = now;
             for (AlertItem item : items) {
                 lastConfluenceAlertAt.put(item.symbol(), now);
+            }
+        }
+        return outcome;
+    }
+
+    /**
+     * 检查放量突破结果中的「平地突发暴涨」币种（未命中潜伏池但单根 1h 剧烈放量突破），
+     * 满足突发异动阈值且 12 小时内未告警过的币种立即发送「突发异动快报」邮件。
+     */
+    public EmailNotificationService.SendOutcome notifySuddenSurgeIfAny(
+            Map<String, SetupScanService.ScanResult> scanResults) {
+        var cfg = appProperties.getSetupScan().getSuddenSurge();
+        if (scanResults == null || scanResults.isEmpty() || !isMailAlertEnabled()
+                || cfg == null || !cfg.isEnabled()) {
+            return new EmailNotificationService.SendOutcome(false, "突发异动快报未开启或无扫描结果");
+        }
+        SetupScanService.ScanResult spikeResult = scanResults.get(SetupScanService.TYPE_VOLUME_SPIKE);
+        if (spikeResult == null || spikeResult.matches() == null || spikeResult.matches().isEmpty()) {
+            return new EmailNotificationService.SendOutcome(false, "无新增突发异动信号");
+        }
+
+        long now = clock.getAsLong();
+        pruneCooldown(lastSuddenSurgeAlertAt, now);
+
+        double minChange = cfg.getMinChangePercent() / 100.0;
+        List<AlertItem> items = new ArrayList<>();
+        for (SetupScanService.SetupMatch m : spikeResult.matches()) {
+            // 命中潜伏池的标的已由 S级共振告警 负责推送，避免同一扫描周期重复发两封邮件
+            if (m.note() != null && m.note().startsWith("[🔥")) continue;
+            Long lastAt = lastSuddenSurgeAlertAt.get(m.symbol());
+            if (lastAt != null && now - lastAt < ALERT_COOLDOWN_MS) continue;
+            if (m.changePercent() < minChange) continue;
+            if (m.volumeRatio() < cfg.getMinVolumeMultiple()) continue;
+            if (m.quoteVolume24h() < cfg.getMinQuoteVolume24h()) continue;
+
+            String tag = String.format("量 %.0fx · 1h %+.1f%%", m.volumeRatio(), m.changePercent() * 100);
+            items.add(new AlertItem(m.symbol(), "放量首爆", tag, m.price(),
+                    m.changePercent(), m.riskReward(), safe(m.note())));
+        }
+        if (items.isEmpty()) {
+            return new EmailNotificationService.SendOutcome(false, "无新增突发异动信号");
+        }
+
+        boolean btcCrash = items.stream().anyMatch(i -> i.note() != null && i.note().contains("⚠️大盘急跌"));
+        String subject = String.format("[ba-analysis] %s⚡突发异动快报：共 %d 个合约放量暴涨 (%s)",
+                btcCrash ? "[⚠️大盘急跌慎追] " : "",
+                items.size(), TIME_FMT.format(Instant.ofEpochMilli(now)));
+        String html = buildSuddenSurgeAlertHtml(items, now, btcCrash);
+        EmailNotificationService.SendOutcome outcome =
+                emailService.sendHtmlEmail(subject, html, "突发异动快报",
+                        items.stream().map(AlertItem::symbol).toList(), items.size());
+        if (outcome.success()) {
+            lastAlertSentAt = now;
+            for (AlertItem item : items) {
+                lastSuddenSurgeAlertAt.put(item.symbol(), now);
             }
         }
         return outcome;
@@ -345,9 +401,27 @@ public class WorkflowConfluenceService {
     }
 
     static String buildConfluenceAlertHtml(List<AlertItem> items, long now, boolean btcCrash) {
+        return buildAlertHtml(
+                "🔥 S级共振点火告警（潜伏池 + 盘中启动）",
+                "共振来源",
+                "#dc2626", "#fef2f2", "#fecaca",
+                items, now, btcCrash);
+    }
+
+    static String buildSuddenSurgeAlertHtml(List<AlertItem> items, long now, boolean btcCrash) {
+        return buildAlertHtml(
+                "⚡ 突发异动快报（平地放量首爆）",
+                "异动强度",
+                "#d97706", "#fffbeb", "#fde68a",
+                items, now, btcCrash);
+    }
+
+    private static String buildAlertHtml(String title, String tagHeader,
+                                         String titleColor, String headerBg, String headerBorder,
+                                         List<AlertItem> items, long now, boolean btcCrash) {
         StringBuilder sb = new StringBuilder(2048);
         sb.append("<div style=\"font-family:Arial,sans-serif;font-size:13px;color:#222;\">");
-        sb.append("<h3 style=\"margin:0 0 8px 0;color:#dc2626;\">🔥 S级共振点火告警（潜伏池 + 盘中启动）</h3>");
+        sb.append("<h3 style=\"margin:0 0 8px 0;color:").append(titleColor).append(";\">").append(title).append("</h3>");
         if (btcCrash) {
             sb.append("<p style=\"padding:8px 10px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-weight:bold;border-radius:4px;\">")
               .append("⚠️ 风险提示：当前 BTC 正处于急跌状态（1h≤-2.5% 或 24h≤-6%），逆势突破假突破概率较高，务必严控仓位或等待企稳后再进场。</p>");
@@ -356,14 +430,14 @@ public class WorkflowConfluenceService {
           .append(TIME_FMT.format(Instant.ofEpochMilli(now)))
           .append("</strong> · 命中数量：<strong>").append(items.size()).append("</strong>（同一币种 12h 内不重复提醒）</p>");
         sb.append("<table style=\"border-collapse:collapse;width:100%;margin-top:10px;font-size:12px;\">");
-        sb.append("<thead><tr style=\"background:#fef2f2;text-align:left;\">")
-          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">币种</th>")
-          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">点火形态</th>")
-          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">共振来源</th>")
-          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">现价</th>")
-          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">触发涨跌</th>")
-          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">盈亏比</th>")
-          .append("<th style=\"padding:6px 8px;border:1px solid #fecaca;\">详情</th>")
+        sb.append("<thead><tr style=\"background:").append(headerBg).append(";text-align:left;\">")
+          .append("<th style=\"padding:6px 8px;border:1px solid ").append(headerBorder).append(";\">币种</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid ").append(headerBorder).append(";\">点火形态</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid ").append(headerBorder).append(";\">").append(tagHeader).append("</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid ").append(headerBorder).append(";\">现价</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid ").append(headerBorder).append(";\">触发涨跌</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid ").append(headerBorder).append(";\">盈亏比</th>")
+          .append("<th style=\"padding:6px 8px;border:1px solid ").append(headerBorder).append(";\">详情</th>")
           .append("</tr></thead><tbody>");
         for (AlertItem item : items) {
             sb.append("<tr>")
@@ -371,7 +445,7 @@ public class WorkflowConfluenceService {
               .append(escapeHtml(item.symbol())).append("</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;color:#16a34a;font-weight:bold;\">")
               .append(escapeHtml(item.triggerType())).append("</td>")
-              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;color:#dc2626;font-weight:bold;\">")
+              .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;color:").append(titleColor).append(";font-weight:bold;\">")
               .append(escapeHtml(item.confluenceTag())).append("</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">").append(plainPrice(item.price())).append("</td>")
               .append("<td style=\"padding:5px 8px;border:1px solid #e5e7eb;\">")
@@ -442,8 +516,8 @@ public class WorkflowConfluenceService {
         map.entrySet().removeIf(e -> now - e.getValue().updatedAt() > ttlMs);
     }
 
-    private void pruneAlertCooldown(long now) {
-        lastConfluenceAlertAt.entrySet().removeIf(e -> now - e.getValue() > ALERT_COOLDOWN_MS);
+    private static void pruneCooldown(Map<String, Long> map, long now) {
+        map.entrySet().removeIf(e -> now - e.getValue() > ALERT_COOLDOWN_MS);
     }
 
     private static String safe(String s) {

@@ -75,6 +75,7 @@ public class EmailLogService {
     public String nextBatchNo(String scene) {
         String prefix = switch (scene == null ? "" : scene) {
             case "S级共振告警", "S-tier confluence" -> "SC";
+            case "突发异动快报", "sudden surge" -> "SG";
             case "4h连涨告警", "4h rise alert" -> "4H";
             case "每日早报", "daily morning digest" -> "DY";
             default -> "EM";

@@ -131,4 +131,43 @@ class WorkflowConfluenceServiceTest {
         assertThat(service.sendDailyMorningDigest(reports).success()).isTrue();
         verify(emailService, times(2)).sendHtmlEmail(anyString(), anyString(), anyString(), anyList(), anyInt());
     }
+
+    @Test
+    void notifySuddenSurgeSkipsConfluenceAndEnforcesThresholdsAndCooldown() {
+        SetupScanService.SetupMatch surge = new SetupScanService.SetupMatch(
+                "ATUSDT", 0.06197, 0.503, 0, 48.0, 0, 0.055, 0.041, 0.085, 1.1,
+                0.0, 0, 0, 0.00005, 6_286_769, clock.get(), 1,
+                "1h +50.3% · 量 48x · 破 20 日高 0.0550 · 买盘 60%");
+        SetupScanService.SetupMatch confluence = new SetupScanService.SetupMatch(
+                "ZETAUSDT", 0.076, 0.25, 0, 30.0, 0, 0.071, 0.068, 0.095, 2.3,
+                0.15, 0, 0, -0.0001, 15_000_000, clock.get(), 1,
+                "[🔥S级共振:底部吸筹] 1h +25.0% · 量 30x");
+        SetupScanService.SetupMatch mild = new SetupScanService.SetupMatch(
+                "SMALLUSDT", 1.10, 0.08, 0, 12.0, 0, 1.05, 1.01, 1.25, 1.7,
+                0.0, 0, 0, 0.0, 5_000_000, clock.get(), 1,
+                "1h +8.0% · 量 12x");
+
+        Map<String, SetupScanService.ScanResult> scanResults = Map.of(
+                SetupScanService.TYPE_VOLUME_SPIKE,
+                new SetupScanService.ScanResult(clock.get(), SetupScanService.TYPE_VOLUME_SPIKE, 500, 3,
+                        List.of(surge, confluence, mild)));
+
+        assertThat(service.notifySuddenSurgeIfAny(scanResults).success()).isTrue();
+        ArgumentCaptor<String> subject = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> html = ArgumentCaptor.forClass(String.class);
+        verify(emailService, times(1)).sendHtmlEmail(
+                subject.capture(), html.capture(), eq("突发异动快报"), eq(List.of("ATUSDT")), eq(1));
+        assertThat(subject.getValue()).contains("⚡突发异动快报").contains("1 个");
+        assertThat(html.getValue()).contains("ATUSDT").contains("放量首爆").doesNotContain("ZETAUSDT").doesNotContain("SMALLUSDT");
+
+        // 6 小时内防重跳过
+        clock.addAndGet(6 * HOUR);
+        assertThat(service.notifySuddenSurgeIfAny(scanResults).success()).isFalse();
+        verify(emailService, times(1)).sendHtmlEmail(anyString(), anyString(), anyString(), anyList(), anyInt());
+
+        // 13 小时后再次触发允许发信
+        clock.addAndGet(7 * HOUR);
+        assertThat(service.notifySuddenSurgeIfAny(scanResults).success()).isTrue();
+        verify(emailService, times(2)).sendHtmlEmail(anyString(), anyString(), anyString(), anyList(), anyInt());
+    }
 }

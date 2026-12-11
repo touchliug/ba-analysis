@@ -1261,6 +1261,7 @@ function renderEmailLogs() {
                 <select id="el-scene" class="toolbar-select">
                     <option value="ALL">全部</option>
                     <option value="S级共振告警">S级共振告警</option>
+                    <option value="突发异动快报">突发异动快报</option>
                     <option value="4h连涨告警">4h连涨告警</option>
                     <option value="每日早报">每日早报</option>
                 </select>

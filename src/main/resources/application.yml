@@ -236,6 +236,11 @@ binance:
       require-breakout: true
       max-distance-above-breakout-percent: 15
       min-taker-buy-ratio: 0.50
+    sudden-surge:
+      enabled: true
+      min-change-percent: 15.0
+      min-volume-multiple: 15.0
+      min-quote-volume24h: 3000000
     flag-breakout:
       prior-gain-days: 30
       min-prior-gain-percent: 50

@@ -3,14 +3,20 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>dome</title>
+    <title>指标监控台</title>
     <link rel="icon" href="data:,">
-    <link rel="stylesheet" href="css/style.css?v=20261211">
+    <link rel="stylesheet" href="css/style.css?v=20261211b">
 </head>
 <body>
     <header class="header">
-        <h1 class="header-title">dome</h1>
+        <h1 class="header-title">指标监控台</h1>
         <div class="header-status">
+            <div class="theme-switcher" id="theme-switcher" title="切换界面配色（上班推荐办公/隐身）">
+                <button type="button" class="theme-btn" data-theme="office">办公</button>
+                <button type="button" class="theme-btn" data-theme="stealth">隐身</button>
+                <button type="button" class="theme-btn" data-theme="dark">暗夜</button>
+            </div>
+            <span class="divider">|</span>
             <span id="health-indicator" class="status-dot offline"></span>
             <span id="health-text">检测中...</span>
             <span class="divider">|</span>
@@ -31,6 +37,6 @@
         <main class="content" id="content">
         </main>
     </div>
-    <script src="js/app.js?v=20261211"></script>
+    <script src="js/app.js?v=20261211b"></script>
 </body>
 </html>

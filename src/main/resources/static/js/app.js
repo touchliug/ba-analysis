@@ -179,7 +179,7 @@ const RATIO_LABELS = {
 };
 const TICKER_TITLES = { gainers: '24h 涨幅榜', losers: '24h 跌幅榜', volume: '24h 成交额榜' };
 const CORE_SCAN_ITEMS = [
-    { view: 'market-workflow', label: '🔥 共振工作流' },
+    { view: 'market-workflow', label: '核心工作流' },
     { view: 'market-setup', label: '启动扫描' },
     { view: 'market-four-hour-rise', label: '4h连涨告警' },
     { view: 'market-hourly-rise', label: '小时连涨OI增' }
@@ -1164,11 +1164,11 @@ function renderFourHourRiseTable(r) {
     const trs = filtered.map((m, idx) => {
         const endStr = new Date(m.windowEnd + 1).toLocaleString('zh-CN', { hour12: false });
         const badge = m.confluenceTag
-            ? ` <span style="display:inline-block;padding:1px 5px;border-radius:4px;background:rgba(220,38,38,.15);color:#ef4444;font-size:11px;font-weight:600">${escHtml(m.confluenceTag)}</span>`
+            ? ` <span class="wf-badge">${escHtml(m.confluenceTag.replace('🔥', ''))}</span>`
             : '';
         const excessCell = Number.isFinite(m.excessOverBtcPercent) ? pctSpan(m.excessOverBtcPercent * 100, 2) : '--';
         const volRatioCell = Number.isFinite(m.lastBarVolumeRatio) ? `${m.lastBarVolumeRatio.toFixed(1)}x` : '--';
-        return `<tr class="fhr-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer${m.confluenceTag ? ';background:rgba(220,38,38,.05)' : ''}">
+        return `<tr class="fhr-row${m.confluenceTag ? ' wf-hit-row' : ''}" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer">
             <td>${idx + 1}</td>
             <td><strong>${escHtml(m.symbol)}</strong>${badge}</td>
             <td>${fmtNum(m.price)}</td>
@@ -1211,7 +1211,7 @@ function renderFourHourRiseTable(r) {
     }));
 }
 
-/* ===== Market: 🔥 共振工作流总览 ===== */
+/* ===== Market: 核心共振工作流总览 ===== */
 const workflowApi = {
     async dashboard() {
         const res = await fetch('/api/workflow/dashboard');
@@ -1233,12 +1233,12 @@ const workflowApi = {
 function renderWorkflow() {
     const content = document.getElementById('content');
     content.innerHTML = `
-        <div class="page-title">🔥 跨策略共振工作流</div>
+        <div class="page-title">跨策略共振工作流</div>
         <div class="detail-section">
             <div class="flow-hint">
-                闭环流水线：<strong>08:15 建潜伏池</strong>（底部吸筹 + 持仓背离偏多） + <strong>每小时 :40 散户空头拥挤</strong>
+                闭环流水线：<strong>08:15 建潜伏池</strong>（底部吸筹 + 持仓背离偏多） + <strong>每小时 :12 散户空头拥挤</strong>
                 → <strong>盘中点火扫描</strong>（放量突破 / 高位旗形 / 突破回踩 / 4h连涨）→ 命中交集即标为
-                <strong style="color:#ef4444">🔥S级共振</strong> 并即时发邮件告警（12h防重）。
+                <strong class="wf-source">S级共振</strong> 并即时发邮件告警（12h防重）。
             </div>
             <div class="market-toolbar" style="margin-top:10px;gap:8px;flex-wrap:wrap">
                 <button class="btn-primary" id="wf-run">一键运行完整工作流</button>
@@ -1307,13 +1307,13 @@ async function loadWorkflow(fastPoll) {
         const hitTable = renderFlowLinkRows(hits, `
             <thead><tr><th>币种</th><th>点火形态</th><th>共振来源</th><th>现价</th><th>涨跌</th><th>详情</th></tr></thead>
             <tbody>${hits.map(h => `
-                <tr class="wf-row" data-symbol="${escHtml(h.symbol)}" style="cursor:pointer;background:rgba(220,38,38,.06)">
+                <tr class="wf-row wf-hit-row" data-symbol="${escHtml(h.symbol)}" style="cursor:pointer">
                     <td><strong>${escHtml(h.symbol)}</strong></td>
-                    <td style="color:#16a34a;font-weight:600">${escHtml(h.triggerType)}</td>
-                    <td style="color:#ef4444;font-weight:600">${escHtml(h.confluenceTag)}</td>
+                    <td class="wf-trigger">${escHtml(h.triggerType)}</td>
+                    <td class="wf-source">${escHtml((h.confluenceTag || '').replace('🔥', ''))}</td>
                     <td>${fmtNum(h.price)}</td>
                     <td>${pctSpan((h.changePercent || 0) * 100, 2)}</td>
-                    <td style="font-size:12px;color:var(--text-dim)">${escHtml(h.detail || '')}</td>
+                    <td class="wf-note-dim">${escHtml(h.detail || '')}</td>
                 </tr>`).join('')}</tbody>`);
 
         const renderPoolTable = (items) => renderFlowLinkRows(items, `
@@ -1323,7 +1323,7 @@ async function loadWorkflow(fastPoll) {
                     <td><strong>${escHtml(it.symbol)}</strong></td>
                     <td>${it.price ? fmtNum(it.price) : '--'}</td>
                     <td>${it.score != null ? it.score : '-'}</td>
-                    <td style="font-size:12px;color:var(--text-dim)">${escHtml(it.detail || '')}</td>
+                    <td class="wf-note-dim">${escHtml(it.detail || '')}</td>
                 </tr>`).join('')}</tbody>`);
 
         const fyTable = renderFlowLinkRows(fy, `
@@ -1333,26 +1333,26 @@ async function loadWorkflow(fastPoll) {
                     <td><strong>${escHtml(c.symbol)}</strong></td>
                     <td>${fmtNum(c.currentPrice)}</td>
                     <td>${c.score != null ? c.score : '-'}</td>
-                    <td style="font-size:12px;color:var(--text-dim)">${escHtml(c.detail || '')}</td>
+                    <td class="wf-note-dim">${escHtml(c.detail || '')}</td>
                 </tr>`).join('')}</tbody>`);
 
         box.innerHTML = `
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px">
-                <div class="stat-card"><div class="stat-label">🔥 当前共振信号</div><div class="stat-value" style="color:#ef4444">${hits.length}</div></div>
+                <div class="stat-card"><div class="stat-label">当前共振信号</div><div class="stat-value hit">${hits.length}</div></div>
                 <div class="stat-card"><div class="stat-label">底部吸筹 (72h池)</div><div class="stat-value">${accum.length}</div></div>
                 <div class="stat-card"><div class="stat-label">持仓偏多 (72h池)</div><div class="stat-value">${oiLong.length}</div></div>
                 <div class="stat-card"><div class="stat-label">空头拥挤 (1h池)</div><div class="stat-value">${retail.length}</div></div>
                 <div class="stat-card"><div class="stat-label">首阴见顶风控</div><div class="stat-value">${fy.length}</div></div>
             </div>
-            <h4 style="margin:10px 0 6px;color:#ef4444">1. 🔥 当前共振点火信号（潜伏池 ∩ 点火器，共 ${hits.length} 条）</h4>
+            <h4 class="wf-title-hit">1. 当前共振点火信号（潜伏池 ∩ 点火器，共 ${hits.length} 条）</h4>
             ${hitTable}
-            <h4 style="margin:16px 0 6px;color:#16a34a">2. 底部吸筹潜伏池（共 ${accum.length} 个）</h4>
+            <h4 class="wf-title-ok">2. 底部吸筹潜伏池（共 ${accum.length} 个）</h4>
             ${renderPoolTable(accum)}
-            <h4 style="margin:16px 0 6px;color:#3b82f6">3. 持仓背离偏多池（共 ${oiLong.length} 个）</h4>
+            <h4 class="wf-title-info">3. 持仓背离偏多池（共 ${oiLong.length} 个）</h4>
             ${renderPoolTable(oiLong)}
-            <h4 style="margin:16px 0 6px;color:#f59e0b">4. 散户空头拥挤池（共 ${retail.length} 个）</h4>
+            <h4 class="wf-title-warn">4. 散户空头拥挤池（共 ${retail.length} 个）</h4>
             ${renderPoolTable(retail)}
-            <h4 style="margin:16px 0 6px;color:#dc2626">5. 首阴日见顶风控（共 ${fy.length} 个）</h4>
+            <h4 class="wf-title-risk">5. 首阴日见顶风控（共 ${fy.length} 个）</h4>
             ${fyTable}`;
 
         box.querySelectorAll('.wf-row').forEach(tr => tr.addEventListener('click', () => {
@@ -1442,11 +1442,11 @@ async function loadHourlyRise(refresh, silent) {
                 const end = new Date(m.oiEndTime).toLocaleString('zh-CN', { hour12: false });
                 const span = ((m.oiEndTime - m.oiStartTime) / 3600000).toFixed(0);
                 const badge = m.confluenceTag
-                    ? ` <span style="display:inline-block;padding:1px 5px;border-radius:4px;background:rgba(220,38,38,.15);color:#ef4444;font-size:11px;font-weight:600">${escHtml(m.confluenceTag)}</span>`
+                    ? ` <span class="wf-badge">${escHtml(m.confluenceTag.replace('🔥', ''))}</span>`
                     : '';
                 const excessCell = Number.isFinite(m.excessOverBtcPercent) ? pctSpan(m.excessOverBtcPercent * 100, 2) : '--';
                 const frCell = Number.isFinite(m.fundingRate) ? pctSpan(m.fundingRate * 100, 4) : '--';
-                return `<tr class="hr-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer${m.confluenceTag ? ';background:rgba(220,38,38,.05)' : ''}">
+                return `<tr class="hr-row${m.confluenceTag ? ' wf-hit-row' : ''}" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer">
                     <td><strong>${escHtml(m.symbol)}</strong>${badge}</td>
                     <td>${fmtNum(m.price)}</td>
                     <td>${pctSpan(m.priceChangePercent * 100, 2)}</td>
@@ -1649,12 +1649,11 @@ async function loadSetup(refresh) {
             const rows = r.matches.map(m => {
                 const tds = cols.cells(m).map(v => `<td>${v}</td>`).join('');
                 const isConfluence = m.note && m.note.startsWith('[🔥');
-                const noteStyle = isConfluence
-                    ? 'font-size:12px;color:#ef4444;font-weight:600'
-                    : 'font-size:12px;color:var(--text-dim)';
-                return `<tr class="su-row" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer${isConfluence ? ';background:rgba(220,38,38,.06)' : ''}">
+                const noteCls = isConfluence ? 'wf-note-hit' : 'wf-note-dim';
+                const cleanNote = (m.note || '').replace('[🔥', '[');
+                return `<tr class="su-row${isConfluence ? ' wf-hit-row' : ''}" data-symbol="${escHtml(m.symbol)}" style="cursor:pointer">
                     <td><strong>${escHtml(m.symbol)}</strong></td>${tds}
-                    <td style="${noteStyle}">${escHtml(m.note || '')}</td></tr>`;
+                    <td class="${noteCls}">${escHtml(cleanNote)}</td></tr>`;
             }).join('');
             box.innerHTML = `
                 <div class="result-summary">共 ${r.matchedCount} 个命中 · 扫描 ${r.totalSymbols} 个币 ·
@@ -1876,8 +1875,10 @@ function sparkline(points) {
     let path = '';
     points.forEach((p, i) => { path += (i === 0 ? 'M' : 'L') + xAt(i).toFixed(1) + ',' + yAt(p[1]).toFixed(1) + ' '; });
     const up = ys[ys.length - 1] >= ys[0];
+    const cs = getComputedStyle(document.documentElement);
+    const strokeCol = (up ? cs.getPropertyValue('--up') : cs.getPropertyValue('--down')).trim() || '#3b5c8e';
     return `<svg viewBox="0 0 ${W} ${H}" class="spark"><path d="${path}" fill="none"
-        stroke="${up ? '#52c41a' : '#ff4d4f'}" stroke-width="2"/></svg>`;
+        stroke="${strokeCol}" stroke-width="2"/></svg>`;
 }
 
 /* ===== Market: 资金流 (价格 / 主动买占比 / OI) ===== */
@@ -1958,11 +1959,22 @@ function flowChart(pts) {
     const panelH = (H - padT - padB - gap * 3) / 4;
     const xAt = i => padL + (n <= 1 ? plotW / 2 : plotW * i / (n - 1));
 
+    const cs = getComputedStyle(document.documentElement);
+    const cv = (k, fb) => cs.getPropertyValue(k).trim() || fb;
+    const colAccent = cv('--accent', '#3b5c8e');
+    const colUp = cv('--up', '#2e7d5b');
+    const colDown = cv('--down', '#b34a4a');
+    const colWarn = cv('--warn', '#a67c2e');
+    const colPurple = cv('--purple', '#6b5b95');
+    const colChartBg = cv('--chart-bg', '#f8f9fb');
+    const colChartGrid = cv('--chart-grid', '#e1e5eb');
+    const colChartText = cv('--chart-text', '#64748b');
+
     const panels = [
-        { key: 'close', label: '收盘价', color: '#1890ff', kind: 'line' },
-        { key: 'buyPct', label: '主动买占比 %', color: '#52c41a', kind: 'bar', min: 0, max: 100, base: 50 },
-        { key: 'oiCoin', label: 'OI（币数）', color: '#fa8c16', kind: 'line' },
-        { key: 'topPos', label: '大户持仓多空比', color: '#722ed1', kind: 'line', base: 1 }
+        { key: 'close', label: '收盘价', color: colAccent, kind: 'line' },
+        { key: 'buyPct', label: '主动买占比 %', color: colUp, kind: 'bar', min: 0, max: 100, base: 50 },
+        { key: 'oiCoin', label: 'OI（币数）', color: colWarn, kind: 'line' },
+        { key: 'topPos', label: '大户持仓多空比', color: colPurple, kind: 'line', base: 1 }
     ];
 
     let svg = `<svg class="flow-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
@@ -1970,8 +1982,8 @@ function flowChart(pts) {
         const top = padT + si * (panelH + gap);
         const vals = pts.map(p => p[s.key]).filter(v => v != null && !isNaN(v));
         if (!vals.length) {
-            svg += `<rect x="${padL}" y="${top}" width="${plotW}" height="${panelH}" fill="#fafafa" stroke="#eee"/>`
-                 + `<text x="${padL + 8}" y="${top + 16}" font-size="12" fill="#bbb">${s.label}（无数据）</text>`;
+            svg += `<rect x="${padL}" y="${top}" width="${plotW}" height="${panelH}" fill="${colChartBg}" stroke="${colChartGrid}"/>`
+                 + `<text x="${padL + 8}" y="${top + 16}" font-size="12" fill="${colChartText}">${s.label}（无数据）</text>`;
             return;
         }
         let lo = s.min != null ? s.min : Math.min(...vals);
@@ -1979,13 +1991,13 @@ function flowChart(pts) {
         if (s.min == null) { const pad = (hi - lo) * 0.08 || Math.abs(hi) * 0.01 || 1; lo -= pad; hi += pad; }
         const yAt = v => top + panelH - (hi === lo ? panelH / 2 : (v - lo) / (hi - lo) * panelH);
 
-        svg += `<rect x="${padL}" y="${top}" width="${plotW}" height="${panelH}" fill="#fafafa" stroke="#eee"/>`;
-        svg += `<text x="8" y="${top + 13}" font-size="12" fill="#666">${s.label}</text>`;
-        svg += `<text x="${padL - 6}" y="${top + 10}" font-size="10" fill="#999" text-anchor="end">${fmtNum(hi)}</text>`;
-        svg += `<text x="${padL - 6}" y="${top + panelH}" font-size="10" fill="#999" text-anchor="end">${fmtNum(lo)}</text>`;
+        svg += `<rect x="${padL}" y="${top}" width="${plotW}" height="${panelH}" fill="${colChartBg}" stroke="${colChartGrid}"/>`;
+        svg += `<text x="8" y="${top + 13}" font-size="12" fill="${colChartText}">${s.label}</text>`;
+        svg += `<text x="${padL - 6}" y="${top + 10}" font-size="10" fill="${colChartText}" text-anchor="end">${fmtNum(hi)}</text>`;
+        svg += `<text x="${padL - 6}" y="${top + panelH}" font-size="10" fill="${colChartText}" text-anchor="end">${fmtNum(lo)}</text>`;
 
         if (s.base != null) {
-            svg += `<line x1="${padL}" y1="${yAt(s.base)}" x2="${padL + plotW}" y2="${yAt(s.base)}" stroke="#bbb" stroke-dasharray="3 3"/>`;
+            svg += `<line x1="${padL}" y1="${yAt(s.base)}" x2="${padL + plotW}" y2="${yAt(s.base)}" stroke="${colChartGrid}" stroke-dasharray="3 3"/>`;
         }
 
         if (s.kind === 'bar') {
@@ -1995,7 +2007,7 @@ function flowChart(pts) {
                 if (v == null || isNaN(v)) return;
                 const y = yAt(v), y0 = yAt(s.base);
                 svg += `<rect x="${(xAt(i) - bw / 2).toFixed(1)}" y="${Math.min(y, y0).toFixed(1)}" width="${bw.toFixed(1)}"`
-                     + ` height="${Math.max(1, Math.abs(y0 - y)).toFixed(1)}" fill="${v >= s.base ? '#52c41a' : '#ff4d4f'}" opacity="0.7"/>`;
+                     + ` height="${Math.max(1, Math.abs(y0 - y)).toFixed(1)}" fill="${v >= s.base ? colUp : colDown}" opacity="0.72"/>`;
             });
         } else {
             let path = '', seg = '';
@@ -2009,8 +2021,8 @@ function flowChart(pts) {
         }
     });
 
-    svg += `<text x="${padL}" y="${H - 6}" font-size="10" fill="#999">${escHtml(formatTime(pts[0].t))}</text>`;
-    svg += `<text x="${W - padR}" y="${H - 6}" font-size="10" fill="#999" text-anchor="end">${escHtml(formatTime(pts[n - 1].t))}</text>`;
+    svg += `<text x="${padL}" y="${H - 6}" font-size="10" fill="${colChartText}">${escHtml(formatTime(pts[0].t))}</text>`;
+    svg += `<text x="${W - padR}" y="${H - 6}" font-size="10" fill="${colChartText}" text-anchor="end">${escHtml(formatTime(pts[n - 1].t))}</text>`;
     return svg + '</svg>';
 }
 
@@ -2024,6 +2036,35 @@ function fmtNum(v) {
     return Number(v.toPrecision(4)).toString();
 }
 
+/* ===== Theme Switcher (office | stealth | dark) ===== */
+const VALID_THEMES = new Set(['office', 'stealth', 'dark']);
+
+function applyTheme(theme) {
+    const t = VALID_THEMES.has(theme) ? theme : 'office';
+    document.documentElement.setAttribute('data-theme', t);
+    try { localStorage.setItem('ba_theme', t); } catch {}
+    document.querySelectorAll('#theme-switcher .theme-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.theme === t);
+    });
+}
+
+function initTheme() {
+    let saved = 'office';
+    try { saved = localStorage.getItem('ba_theme') || 'office'; } catch {}
+    applyTheme(saved);
+    document.querySelectorAll('#theme-switcher .theme-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            applyTheme(btn.dataset.theme);
+            if (state.currentView === 'market-flow' || state.currentView === 'market-stage') {
+                renderCurrentView();
+            }
+        });
+    });
+}
+
 /* ===== Bootstrap ===== */
-document.addEventListener('DOMContentLoaded', init);
+document.addEventListener('DOMContentLoaded', () => {
+    initTheme();
+    init();
+});
 

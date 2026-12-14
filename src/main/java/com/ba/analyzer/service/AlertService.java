@@ -1,7 +1,8 @@
 package com.ba.analyzer.service;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -33,7 +34,6 @@ import java.util.Map;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class AlertService {
 
     private static final long HOUR = 3_600_000L;
@@ -42,6 +42,21 @@ public class AlertService {
     private static final double MIN_QUOTE_1H = 1_000_000;    // 或单根小时线 100 万 U
 
     private final JdbcTemplate jdbc;
+    private final SymbolService symbolService;
+
+    @Autowired
+    public AlertService(JdbcTemplate jdbc, ObjectProvider<SymbolService> symbolServiceProvider) {
+        this(jdbc, symbolServiceProvider == null ? null : symbolServiceProvider.getIfAvailable());
+    }
+
+    public AlertService(JdbcTemplate jdbc) {
+        this(jdbc, (SymbolService) null);
+    }
+
+    AlertService(JdbcTemplate jdbc, SymbolService symbolService) {
+        this.jdbc = jdbc;
+        this.symbolService = symbolService;
+    }
 
     public record Alert(String symbol, String type, long time, double price, double chg1h,
                         double volRatio, double quote24h, double oiChg1h, double funding,
@@ -55,43 +70,49 @@ public class AlertService {
         long since = now - (hours + 25) * HOUR;
         long from = now - hours * HOUR;
 
-        List<String> symbols = jdbc.queryForList(
-                "SELECT symbol FROM symbols WHERE status='TRADING'", String.class);
-        if (symbols.isEmpty()) return List.of();
-        String in = String.join(",", Collections.nCopies(symbols.size(), "?"));
+        List<String> symbols = symbolService != null
+                ? symbolService.getSymbolNames()
+                : jdbc.queryForList("SELECT symbol FROM symbols WHERE status='TRADING' AND quote_asset='USDT'",
+                String.class);
+        if (symbols == null || symbols.isEmpty()) return List.of();
 
-        // 1) 1h K 线：symbol IN (...) 走主键前缀，避免全表扫
-        Object[] kArgs = new Object[symbols.size() + 1];
-        kArgs[0] = since;
-        for (int i = 0; i < symbols.size(); i++) kArgs[i + 1] = symbols.get(i);
         Map<String, List<double[]>> bars = new HashMap<>();   // t, close, qvol
-        jdbc.query("SELECT symbol, open_time, CAST(`close` AS DECIMAL(30,10)) c, "
-                 + "CAST(quote_asset_volume AS DECIMAL(30,2)) v "
-                 + "FROM klines WHERE `interval`='1h' AND open_time >= ? AND symbol IN (" + in + ") "
-                 + "ORDER BY symbol, open_time",
-                rs -> {
-                    bars.computeIfAbsent(rs.getString("symbol"), x -> new ArrayList<>())
-                            .add(new double[]{rs.getLong("open_time"), rs.getDouble("c"), rs.getDouble("v")});
-                }, kArgs);
-
-        // 2) 1h OI
         Map<String, Map<Long, Double>> ois = new HashMap<>();
-        jdbc.query("SELECT symbol, `timestamp` t, CAST(sum_open_interest AS DECIMAL(30,2)) v "
-                 + "FROM open_interest WHERE period='1h' AND `timestamp` >= ? AND symbol IN (" + in + ")",
-                rs -> {
-                    Object v = rs.getObject("v");
-                    if (v == null) return;
-                    ois.computeIfAbsent(rs.getString("symbol"), x -> new HashMap<>())
-                            .put(rs.getLong("t"), ((Number) v).doubleValue());
-                }, kArgs);
-
-        // 3) 最近资金费率（每币取最新一条）
         Map<String, Double> funding = new HashMap<>();
-        jdbc.query("SELECT symbol, CAST(funding_rate AS DECIMAL(20,10)) r FROM funding_rate "
-                 + "WHERE funding_time >= ? AND symbol IN (" + in + ") ORDER BY funding_time",
-                rs -> {
-                    funding.put(rs.getString("symbol"), rs.getDouble("r"));
-                }, kArgs);
+
+        for (List<String> chunk : JdbcDataStore.partition(symbols, JdbcDataStore.IN_CHUNK)) {
+            String in = JdbcDataStore.inPlaceholders(chunk.size());
+            Object[] kArgs = new Object[chunk.size() + 1];
+            kArgs[0] = since;
+            for (int i = 0; i < chunk.size(); i++) kArgs[i + 1] = chunk.get(i);
+
+            // 1) 1h K 线：symbol IN (...) 走主键前缀，避免全表扫
+            jdbc.query("SELECT symbol, open_time, CAST(`close` AS DECIMAL(30,10)) c, "
+                     + "CAST(quote_asset_volume AS DECIMAL(30,2)) v "
+                     + "FROM klines WHERE `interval`='1h' AND open_time >= ? AND symbol IN (" + in + ") "
+                     + "ORDER BY symbol, open_time",
+                    rs -> {
+                        bars.computeIfAbsent(rs.getString("symbol"), x -> new ArrayList<>())
+                                .add(new double[]{rs.getLong("open_time"), rs.getDouble("c"), rs.getDouble("v")});
+                    }, kArgs);
+
+            // 2) 1h OI
+            jdbc.query("SELECT symbol, `timestamp` t, CAST(sum_open_interest AS DECIMAL(30,2)) v "
+                     + "FROM open_interest WHERE period='1h' AND `timestamp` >= ? AND symbol IN (" + in + ")",
+                    rs -> {
+                        Object v = rs.getObject("v");
+                        if (v == null) return;
+                        ois.computeIfAbsent(rs.getString("symbol"), x -> new HashMap<>())
+                                .put(rs.getLong("t"), ((Number) v).doubleValue());
+                    }, kArgs);
+
+            // 3) 最近资金费率（每币取最新一条）
+            jdbc.query("SELECT symbol, CAST(funding_rate AS DECIMAL(20,10)) r FROM funding_rate "
+                     + "WHERE funding_time >= ? AND symbol IN (" + in + ") ORDER BY funding_time",
+                    rs -> {
+                        funding.put(rs.getString("symbol"), rs.getDouble("r"));
+                    }, kArgs);
+        }
 
         List<Alert> out = new ArrayList<>();
         for (var e : bars.entrySet()) {

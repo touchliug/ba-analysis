@@ -49,19 +49,21 @@ public class ReportWriter {
             java.time.LocalDate cutoff = java.time.LocalDate.now().minusDays(MAX_REPORT_KEEP_DAYS);
             DateTimeFormatter dirFormatter = DateTimeFormatter.ofPattern("yyyyMMdd");
 
-            Files.list(reportRoot).forEach(p -> {
-                try {
-                    if (Files.isDirectory(p)) {
-                        java.time.LocalDate dirDate = java.time.LocalDate.parse(
-                                p.getFileName().toString(), dirFormatter);
-                        if (dirDate.isBefore(cutoff)) {
-                            deleteDirectory(p.toFile());
-                            log.info("Cleaned old report directory: {}", p);
+            try (var stream = Files.list(reportRoot)) {
+                stream.forEach(p -> {
+                    try {
+                        if (Files.isDirectory(p)) {
+                            java.time.LocalDate dirDate = java.time.LocalDate.parse(
+                                    p.getFileName().toString(), dirFormatter);
+                            if (dirDate.isBefore(cutoff)) {
+                                deleteDirectory(p.toFile());
+                                log.info("Cleaned old report directory: {}", p);
+                            }
                         }
+                    } catch (Exception ignored) {
                     }
-                } catch (Exception ignored) {
-                }
-            });
+                });
+            }
         } catch (Exception e) {
             log.warn("Failed to clean old reports", e);
         }

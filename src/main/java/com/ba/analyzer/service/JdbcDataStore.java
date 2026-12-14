@@ -214,11 +214,21 @@ public class JdbcDataStore {
 
     /** 全市场每个 symbol 取该 ratioType+period 的最新一条 (供 ranking 接口)。 */
     public List<LongShortRatioData> getLatestLongShortRatioAll(String ratioType, String period) {
+        return getLatestLongShortRatioAll(ratioType, period, System.currentTimeMillis() - 2L * 86_400_000L);
+    }
+
+    /** 全市场每个 symbol 取该 ratioType+period 在 sinceMs 之后的最新一条，避免全表扫描与混入历史下架币。 */
+    public List<LongShortRatioData> getLatestLongShortRatioAll(String ratioType, String period, long sinceMs) {
+        boolean bounded = sinceMs > 0;
+        String timeFilter = bounded ? " AND `timestamp` >= ?" : "";
         String sql = "SELECT l.* FROM long_short_ratio l " +
                 "JOIN (SELECT symbol, MAX(`timestamp`) mt FROM long_short_ratio " +
-                "      WHERE ratio_type=? AND period=? GROUP BY symbol) g " +
+                "      WHERE ratio_type=? AND period=?" + timeFilter + " GROUP BY symbol) g " +
                 "ON l.symbol=g.symbol AND l.`timestamp`=g.mt " +
                 "WHERE l.ratio_type=? AND l.period=?";
+        if (bounded) {
+            return jdbc.query(sql, this::mapLsr, ratioType, period, sinceMs, ratioType, period);
+        }
         return jdbc.query(sql, this::mapLsr, ratioType, period, ratioType, period);
     }
 

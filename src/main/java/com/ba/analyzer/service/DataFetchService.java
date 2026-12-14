@@ -30,23 +30,30 @@ public class DataFetchService {
 
     private static final long DAY_MS = 86_400_000L;
     private static final long HOUR_MS = 3_600_000L;
-    /** 批量 K 线缓存有效期: 一批分析(多个分析器串行)几秒内跑完, 60s 足够覆盖且不会明显过时。 */
-    private static final long KLINE_CACHE_TTL_MS = 60_000L;
+    /** 批量 K 线 / OI 缓存有效期 3 分钟: 既覆盖日线批内复用, 也让 :10 hourly-scan 与 :12 setup-scan 复用 1h 数据。 */
+    private static final long KLINE_CACHE_TTL_MS = 180_000L;
+    private static final long OI_CACHE_TTL_MS = 180_000L;
 
     /**
      * 按周期缓存最近一次批量 K 线查询。各分析器请求的根数不同, 缓存住"取过的最大根数",
-     * 小请求直接切片复用; 1d 与 1h 各自一份, 互不覆盖。
+     * 小请求直接切片复用; 1d / 4h / 1h 各自一份, 互不覆盖。
      */
     private record CachedKlines(long at, int fetchedLimit, List<String> symbols,
                                 Map<String, List<KlineData>> data) {}
 
+    private record CachedOi(long at, int fetchedLimit, List<String> symbols,
+                            Map<String, List<OpenInterestData>> data) {}
+
     private final Map<String, CachedKlines> klineCaches = new ConcurrentHashMap<>();
+    private final Map<String, Object> klineLocks = new ConcurrentHashMap<>();
+    private final Map<String, CachedOi> oiCaches = new ConcurrentHashMap<>();
+    private final Map<String, Object> oiLocks = new ConcurrentHashMap<>();
 
     public Map<String, List<KlineData>> fetchDailyKlines(List<String> symbols, int days) {
         return fetchKlines(symbols, "1d", days);
     }
 
-    /** 按周期批量取最近 limit 根 K 线 (1d/1h)。 */
+    /** 按周期批量取最近 limit 根 K 线 (1d/1h)，冷加载按周期单飞防击穿。 */
     public Map<String, List<KlineData>> fetchKlines(List<String> symbols, String interval, int limit) {
         if (symbols == null || symbols.isEmpty()) return Map.of();
         long now = System.currentTimeMillis();
@@ -58,35 +65,64 @@ public class DataFetchService {
             return trimKlinesByPeriod(c.data(), limit);
         }
 
-        // 时间下界: 只取需要的区间(多留 10 根余量吸收停牌/缺口), 避免窗口函数扫该币全部历史。
-        long since = now - (long) (need + 10) * intervalMillis(interval);
-        Map<String, List<KlineData>> stored = dataStore.getKlinesBatch(symbols, interval, need, since);
-        if (stored.size() < symbols.size() * 0.9) {
-            log.warn("DB has {} klines for only {}/{} symbols; sync service may be behind",
-                    interval, stored.size(), symbols.size());
+        Object lock = klineLocks.computeIfAbsent(interval, k -> new Object());
+        synchronized (lock) {
+            now = System.currentTimeMillis();
+            c = klineCaches.get(interval);
+            if (c != null && now - c.at() < KLINE_CACHE_TTL_MS
+                    && c.fetchedLimit() >= need && c.symbols().equals(symbols)) {
+                return trimKlinesByPeriod(c.data(), limit);
+            }
+
+            // 时间下界: 只取需要的区间(多留 10 根余量吸收停牌/缺口), 避免窗口函数扫该币全部历史。
+            long since = now - (long) (need + 10) * intervalMillis(interval);
+            Map<String, List<KlineData>> stored = dataStore.getKlinesBatch(symbols, interval, need, since);
+            if (stored.size() < symbols.size() * 0.9) {
+                log.warn("DB has {} klines for only {}/{} symbols; sync service may be behind",
+                        interval, stored.size(), symbols.size());
+            }
+            klineCaches.put(interval, new CachedKlines(System.currentTimeMillis(), need, List.copyOf(symbols), stored));
+            return trimKlinesByPeriod(stored, limit);
         }
-        klineCaches.put(interval, new CachedKlines(now, need, symbols, stored));
-        return trimKlinesByPeriod(stored, limit);
     }
 
     public Map<String, List<OpenInterestData>> fetchOpenInterestHistoryBatch(List<String> symbols, int days) {
         return fetchOpenInterestHistoryBatch(symbols, "1d", days);
     }
 
-    /** 按周期批量取 OI (1d/1h)。 */
+    /** 按周期批量取 OI (1d/1h)，带 3 分钟单飞缓存避免同批次多分析器重复查库。 */
     public Map<String, List<OpenInterestData>> fetchOpenInterestHistoryBatch(
             List<String> symbols, String period, int limit) {
         if (symbols == null || symbols.isEmpty()) return Map.of();
-        // 时间下界: 同 fetchKlines, 只取需要的区间(多留 10 个周期吸收同步缺口),
-        // 避免窗口函数物化该币全部 OI 历史 —— 1h OI 每天新增 24 行, 只增不减。
-        long since = System.currentTimeMillis() - (long) (limit + 10) * intervalMillis(period);
-        Map<String, List<OpenInterestData>> stored =
-                dataStore.getOpenInterestBatch(symbols, period, limit, since);
-        if (stored.size() < symbols.size() * 0.9) {
-            log.warn("DB has {} OI for only {}/{} symbols; sync service may be behind",
-                    period, stored.size(), symbols.size());
+        long now = System.currentTimeMillis();
+
+        CachedOi c = oiCaches.get(period);
+        if (c != null && now - c.at() < OI_CACHE_TTL_MS
+                && c.fetchedLimit() >= limit && c.symbols().equals(symbols)) {
+            return trimOiByPeriod(c.data(), limit);
         }
-        return stored;
+
+        Object lock = oiLocks.computeIfAbsent(period, k -> new Object());
+        synchronized (lock) {
+            now = System.currentTimeMillis();
+            c = oiCaches.get(period);
+            if (c != null && now - c.at() < OI_CACHE_TTL_MS
+                    && c.fetchedLimit() >= limit && c.symbols().equals(symbols)) {
+                return trimOiByPeriod(c.data(), limit);
+            }
+
+            // 时间下界: 同 fetchKlines, 只取需要的区间(多留 10 个周期吸收同步缺口),
+            // 避免窗口函数物化该币全部 OI 历史 —— 1h OI 每天新增 24 行, 只增不减。
+            long since = now - (long) (limit + 10) * intervalMillis(period);
+            Map<String, List<OpenInterestData>> stored =
+                    dataStore.getOpenInterestBatch(symbols, period, limit, since);
+            if (stored.size() < symbols.size() * 0.9) {
+                log.warn("DB has {} OI for only {}/{} symbols; sync service may be behind",
+                        period, stored.size(), symbols.size());
+            }
+            oiCaches.put(period, new CachedOi(System.currentTimeMillis(), limit, List.copyOf(symbols), stored));
+            return trimOiByPeriod(stored, limit);
+        }
     }
 
     /** 1d / 4h / 1h 周期对应的毫秒数。 */
@@ -134,6 +170,19 @@ public class DataFetchService {
                 result.put(entry.getKey(), List.copyOf(klines));
             } else {
                 result.put(entry.getKey(), List.copyOf(klines.subList(klines.size() - period, klines.size())));
+            }
+        }
+        return result;
+    }
+
+    private Map<String, List<OpenInterestData>> trimOiByPeriod(Map<String, List<OpenInterestData>> oiMap, int period) {
+        Map<String, List<OpenInterestData>> result = new ConcurrentHashMap<>();
+        for (Map.Entry<String, List<OpenInterestData>> entry : oiMap.entrySet()) {
+            List<OpenInterestData> list = entry.getValue();
+            if (list.size() <= period) {
+                result.put(entry.getKey(), List.copyOf(list));
+            } else {
+                result.put(entry.getKey(), List.copyOf(list.subList(list.size() - period, list.size())));
             }
         }
         return result;

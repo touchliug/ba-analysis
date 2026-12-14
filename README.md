@@ -1,10 +1,10 @@
 # ba-analysis — 币安数据分析服务
 
-只读 MySQL 中的 K 线/持仓量/多空比,运行各类分析器并对外提供查询接口。
+读取 MySQL 中的 K 线/持仓量/多空比,运行各类分析器、共振工作流与定时扫描,并通过 Web / API / 邮件推送结果。
 **从不访问币安 API。**
 
 ## 职责
-- 13 个分析器,默认全部禁用,经网页或 API 手动触发(参数规格由各分析器提供,默认值读配置):
+- 13 个分析器,其中 3 个核心日线分析器（底部吸筹/持仓背离/首阴日）默认启用以驱动每日共振工作流,其余默认禁用,均可经网页或 API 手动触发(参数规格由各分析器提供,默认值读配置):
 
 | 分析器 | 定位 |
 |---|---|
@@ -31,7 +31,12 @@
 - 启动扫描 `/api/market/setup-scan?type=volume-spike|flag-breakout|pullback-confirm|retail-short`:
   四个捕捉器共用一次全市场加载(1h + 1d K线、1h OI、多空比、费率), 独立页面「启动扫描」,
   结果按 type 缓存在内存; `type` 见 `/api/market/setup-scan/types`, `refresh=true` 强制重扫
+- 核心共振工作流 `/api/workflow/dashboard`、`POST /api/workflow/run`、`POST /api/workflow/send-digest`:
+  日线 72h 观察池（底部吸筹 / 持仓背离）与小时级启动信号（放量突破 / 高位旗形 / 突破回踩 / 散户空头拥挤）共振匹配,并支持早报、共振提醒、单根放量急涨(`sudden-surge`)与 4h 连涨邮件告警
+- 邮件推送记录 `/api/workflow/email-logs`: 自动存档每次邮件推送到 `email_push_log`（保留 90 天）,支持按场景/币种检索与回溯详情
+- 4h 连涨监控 `/api/market/four-hour-rise`: 最近 N 根已收盘 4h 线连阳 + 放量 + 强于 BTC 过滤,支持定时及手动邮件告警
 - 分析接口 `AnalysisController`、报告输出 `ReportWriter`
+- 可选管理鉴权 `AdminAuthFilter`: 在 `.env` 配置 `ADMIN_PASSWORD` 后自动保护 `POST /api/**`、`/api/workflow/email-logs*` 及 `refresh=true` 强刷请求(支持 Basic Auth / Bearer / `X-Admin-Token`)
 - 币种全集从库推导:`symbols` 表为主、`klines` 去重兜底(同步服务写了哪些币就分析哪些);每次手动/定时分析前都会重新读取
 - 健康检查 `/api/health` 会实际查询数据库,MySQL 不可用时返回 503
 
@@ -39,17 +44,17 @@
 > 该链路只能产出空报告。若将来需要,先在 ba-sync 补 5m K线/OI 同步再恢复。
 
 ## 与 ba-sync 的关系
-两个服务**完全独立**,仅通过 MySQL 交换数据。本服务只读,数据的拉取与写入、schema 的创建
-全部由 `ba-sync` 负责。**首次部署需先启动 `ba-sync` 建表并灌入数据**,否则本服务读到空表。
+两个服务**完全独立**,仅通过 MySQL 交换数据。行情数据表(klines/open_interest/funding_rate/long_short_ratio/ticker_24h/premium_index/symbols)的拉取、写入与 DDL 全部由 `ba-sync` 负责,本服务严格只读;本服务仅自行维护一张推送归档表 `email_push_log`(启动/写入失败时自动降级,不影响分析功能)。**首次部署需先启动 `ba-sync` 建表并灌入数据**,否则本服务读到空表。
 数据读取层 `DataFetchService` 已无任何币安回退逻辑:读不到就返回空并打 warn,提示同步服务落后。
 
 ## 定时任务(application.yml `binance.schedule`,北京时间)
 | 任务 | cron | 说明 |
 |---|---|---|
-| daily-analysis | `0 5 8 * * ?` | 每日运行日线级分析器(含 interval=1d 的连续扫描;有启用的才跑) |
+| daily-analysis | `0 15 8 * * ?` | 每日 08:15 运行已启用的日线级分析器(默认启用底部吸筹/持仓背离/首阴日),更新 72h 观察池并发送早报 |
 | short-term-analysis | `0 */5 * * * ?` | 每 5 分钟运行日内批次(多空比异动;含 interval=1h 的连续扫描;默认关闭) |
 | hourly-scan | `0 10 * * * ?` | 每小时扫描最近 N 根已收盘 1h 连阳且同窗口 `sum_open_interest` 净增(页面读内存缓存) |
-| setup-scan | `0 40 * * * ?` | 每小时运行四个启动捕捉器(放量突破/高位旗形/突破回踩/散户空头拥挤), 与 hourly-scan 错开 |
+| setup-scan | `0 12 * * * ?` | 每小时运行四个启动捕捉器(放量突破/高位旗形/突破回踩/散户空头拥挤)并触发共振/急涨告警 |
+| four-hour-alert | `0 5 0/4 * * ?` | 每 4 小时扫描已收盘 4h 连涨信号并触发邮件告警 |
 
 ## 运行
 ```bash
@@ -76,4 +81,4 @@ cp .env.example .env  # 首次: 填 DB_PASSWORD
 - 证书生成命令封装在 `./start.sh cert`(`keytool` 生成 PKCS12,SAN 含公网 IP + localhost,有效期 10 年)。
 - 443 是特权端口:非 root 启动需先 `./start.sh setcap`(底层 `setcap cap_net_bind_service`),或直接 `sudo ./start.sh`。生产更推荐用 Nginx 反代在 443 终止 SSL。
 - 自签名证书浏览器会提示"不安全";要消除需换正式 CA 证书(如 Let's Encrypt),把 `key-store` 指向对应密钥库即可。
-- 敏感口令(`DB_PASSWORD`、`SSL_KEYSTORE_PASSWORD`)放本地 `.env`(不入库),`start.sh` 启动时自动加载;`SSL_KEYSTORE_PASSWORD` 默认 `changeit`。
+- 敏感口令(`DB_PASSWORD`、`SSL_KEYSTORE_PASSWORD`、`MAIL_PASSWORD`、`ADMIN_PASSWORD`)放本地 `.env`(不入库),`start.sh` 启动时自动加载;`SSL_KEYSTORE_PASSWORD` 默认 `changeit`,`ADMIN_PASSWORD` 留空则不开启接口鉴权。

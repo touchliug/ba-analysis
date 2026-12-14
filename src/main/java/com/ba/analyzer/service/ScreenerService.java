@@ -51,10 +51,10 @@ public class ScreenerService {
 
     private record Cached(long at, List<Row> rows) {}
 
-    /** 缓存 60 秒：一次加载全市场 × 120 天要几十秒，六个筛选器必须共用同一份结果。 */
+    /** 缓存 10 分钟：与 StageService 对齐，六个筛选器共用同一份指标。 */
     private volatile Cached cache;
 
-    private static final long CACHE_TTL_MS = 60_000L;
+    private static final long CACHE_TTL_MS = 600_000L;
 
     /** 冷加载单飞: 过期瞬间只允许一个线程构建指标, 其余线程等待并复用结果。 */
     private final Object cacheLock = new Object();

@@ -27,6 +27,24 @@ server:
 spring:
   mvc:
     log-resolved-exception: false
+  mail:
+    host: smtp.qq.com
+    port: 465
+    username: ${MAIL_USERNAME:}
+    password: ${MAIL_PASSWORD:}
+    protocol: smtps
+    default-encoding: UTF-8
+    properties:
+      mail:
+        smtp:
+          auth: true
+          ssl:
+            enable: true
+          starttls:
+            enable: false
+          connectiontimeout: 10000
+          timeout: 15000
+          writetimeout: 15000
   datasource:
     # 部署机与 MySQL 同机时可改为 127.0.0.1。本服务只读, 不需要写权限的账号也可。
     url: jdbc:mysql://43.155.216.33:3306/ba?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai
@@ -77,7 +95,7 @@ binance:
       volume-surge-ratio: 1.0
 
     bullish-accumulation:
-      enabled: false
+      enabled: true
       lookback-days: 60
       min-score: 65
       min-wave-rise-percent: 40.0
@@ -91,7 +109,7 @@ binance:
 
     # 见顶做空: 连涨N天后首根阴线(已收盘), 次日开盘做空
     first-yin-day:
-      enabled: false
+      enabled: true
       days: 3
       min-total-rise-percent: 15
       min-yin-drop-percent: 2.0
@@ -115,7 +133,7 @@ binance:
 
     # 仓增价不跟: 价稳/升偏多、价跌偏空
     oi-divergence:
-      enabled: false
+      enabled: true
       days: 5
       min-oi-rise-percent: 15
       min-oi-up-days: 4
@@ -225,6 +243,11 @@ binance:
       require-breakout: true      # 纯放量不突破不出信号
       max-distance-above-breakout-percent: 15 # 触发根开盘距20日高最大偏离%, 过滤加速末端追高
       min-taker-buy-ratio: 0.50   # 触发根主动买盘占比下限(数据缺失时不拦截)
+    sudden-surge:
+      enabled: true               # 平地突发暴涨快报 (不要求已突破20日高点, 12h单币防重)
+      min-change-percent: 15.0
+      min-volume-multiple: 15.0
+      min-quote-volume24h: 3000000
     flag-breakout:
       prior-gain-days: 30         # 前置涨幅回看天数
       min-prior-gain-percent: 50  # 波段最低点至最高点前置涨幅下限%
@@ -253,6 +276,10 @@ binance:
       min-oi-change24h-percent: -5
       max-price-drop24h-percent: 8
       max-price-drop6h-percent: 3
+
+  auth:
+    username: ${ADMIN_USERNAME:admin}
+    password: ${ADMIN_PASSWORD:}   # 留空不启用鉴权; 公网部署建议在 .env 设置 ADMIN_PASSWORD
 
   # 分析报告 txt 输出目录 (相对 start.sh 所在目录), 启动时清理 30 天前的报告
   report:

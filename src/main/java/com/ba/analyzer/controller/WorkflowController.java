@@ -171,9 +171,7 @@ public class WorkflowController {
                 Analyzer analyzer = byName.get(targetName);
                 if (analyzer == null) continue;
                 try {
-                    AnalysisReport report = analyzer.analyze(symbols);
-                    analysisScheduler.getLatestReports().put(report.getAnalysisType(), report);
-                    workflowConfluenceService.recordDailyReport(report);
+                    analysisScheduler.runAnalyzerSync(analyzer, symbols);
                 } catch (Exception e) {
                     log.warn("workflow analyzer {} failed: {}", analyzer.getName(), e.getMessage());
                 }
@@ -183,6 +181,8 @@ public class WorkflowController {
             Map<String, SetupScanService.ScanResult> setupRes = setupScanService.scanAll();
             if (notifyConfluence) {
                 workflowConfluenceService.notifySetupConfluenceIfAny(setupRes);
+                workflowConfluenceService.notifySuddenSurgeIfAny(
+                        setupRes, setupScanService.getLastSuddenSurgeCandidates());
             }
 
             lastRunStatus = "执行中：刷新 4h 连涨共振…";

@@ -127,6 +127,29 @@ public class AnalysisScheduler {
         }
     }
 
+    /**
+     * 同步运行指定分析器（与定时批次共享 {@link #runningAnalyzers} 互斥保护），
+     * 写报告、更新缓存并写入共振观察池。若同名分析器正在运行中则直接跳过返回 null。
+     */
+    public AnalysisReport runAnalyzerSync(Analyzer analyzer, List<String> symbols) {
+        String name = analyzer.getName();
+        if (!runningAnalyzers.add(name)) {
+            log.info("Analyzer {} is already running, skipping sync workflow run", name);
+            return latestReports.get(name);
+        }
+        try {
+            AnalysisReport report = analyzer.analyze(symbols);
+            reportWriter.writeReport(report);
+            latestReports.put(report.getAnalysisType(), report);
+            if (workflowConfluenceService != null) {
+                workflowConfluenceService.recordDailyReport(report);
+            }
+            return report;
+        } finally {
+            runningAnalyzers.remove(name);
+        }
+    }
+
     public boolean isRunning(String name) {
         return runningAnalyzers.contains(name);
     }

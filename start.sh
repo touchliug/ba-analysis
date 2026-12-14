@@ -103,13 +103,26 @@ start() {
 stop() {
   local pid; pid=$(pid_of)
   if [ -z "$pid" ]; then echo "未在运行。"; return; fi
-  kill "$pid"; echo "已发送停止信号 (PID $pid)。"
+  kill "$pid"; echo "已发送停止信号 (PID $pid)，等待进程退出..."
+  for _ in $(seq 1 15); do
+    sleep 1
+    if [ -z "$(pid_of)" ]; then
+      echo "进程已安全退出。"
+      return
+    fi
+  done
+  pid=$(pid_of)
+  if [ -n "$pid" ]; then
+    echo "等待超时，强制结束进程 (PID $pid)。"
+    kill -9 "$pid" || true
+    sleep 1
+  fi
 }
 
 case "${1:-start}" in
   start)   start ;;
   stop)    stop ;;
-  restart) stop; sleep 2; start ;;
+  restart) stop; start ;;
   status)  pid=$(pid_of); [ -n "$pid" ] && echo "运行中 (PID $pid)" || echo "未运行" ;;
   log)     tail -f "$LOG" ;;
   config)  init_config ;;

@@ -1,6 +1,12 @@
 /* ===== API Layer ===== */
 const API_BASE = '/api/analysis';
 
+function formatHttpError(res, fallback) {
+    if (res.status === 401) return '需要管理员认证 (401)，请刷新页面输入凭据';
+    if (res.status === 503) return '扫描进行中或服务暂不可用 (503)，请稍后重试';
+    return fallback;
+}
+
 const api = {
     async health() {
         const ctrl = new AbortController();
@@ -54,7 +60,7 @@ const api = {
                 signal: ctrl.signal
             });
             if (res.status === 429) throw new Error('rate_limited');
-            if (!res.ok) throw new Error(`sync failed: ${res.status}`);
+            if (!res.ok) throw new Error(formatHttpError(res, `sync failed: ${res.status}`));
             return res.json();
         } finally {
             clearTimeout(tid);
@@ -137,14 +143,14 @@ const marketApi = {
     },
     async hourlyRise(periods, refresh) {
         const res = await fetch(`${MARKET_BASE}/hourly-rise-oi?periods=${periods || 4}&refresh=${refresh ? 'true' : 'false'}`);
-        if (!res.ok) throw new Error(res.status === 503 ? '扫描进行中，请稍后' : 'hourly scan failed');
+        if (!res.ok) throw new Error(formatHttpError(res, 'hourly scan failed'));
         return res.json();
     },
     async fourHourRise(periods, refresh) {
         const q = new URLSearchParams({ refresh: refresh ? 'true' : 'false' });
         if (periods) q.set('periods', String(periods));
         const res = await fetch(`${MARKET_BASE}/four-hour-rise?${q.toString()}`);
-        if (!res.ok) throw new Error(res.status === 503 ? '扫描进行中，请稍后' : '4h rise scan failed');
+        if (!res.ok) throw new Error(formatHttpError(res, '4h rise scan failed'));
         return res.json();
     },
     async sendFourHourRiseMail(periods) {
@@ -154,7 +160,9 @@ const marketApi = {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.success) {
-            throw new Error(data.error || `邮件发送失败 (${res.status})`);
+            throw new Error(res.status === 401
+                ? formatHttpError(res)
+                : (data.error || `邮件发送失败 (${res.status})`));
         }
         return data;
     },
@@ -165,7 +173,7 @@ const marketApi = {
     },
     async setupScan(type, refresh) {
         const res = await fetch(`${MARKET_BASE}/setup-scan?type=${encodeURIComponent(type || 'volume-spike')}&refresh=${refresh ? 'true' : 'false'}`);
-        if (!res.ok) throw new Error(res.status === 503 ? '扫描进行中，请稍后' : 'setup scan failed');
+        if (!res.ok) throw new Error(formatHttpError(res, 'setup scan failed'));
         return res.json();
     }
 };
@@ -1222,12 +1230,15 @@ const workflowApi = {
     },
     async run() {
         const res = await fetch('/api/workflow/run', { method: 'POST' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) throw new Error(formatHttpError(res, `HTTP ${res.status}`));
         return res.json();
     },
     async sendDigest() {
         const res = await fetch('/api/workflow/send-digest', { method: 'POST' });
         const body = await res.json().catch(() => ({}));
+        if (res.status === 401) {
+            return { ok: false, error: formatHttpError(res) };
+        }
         return { ok: res.ok, ...body };
     },
     async emailLogs(scene, keyword, limit) {
@@ -1236,12 +1247,12 @@ const workflowApi = {
         if (keyword) q.set('keyword', keyword);
         q.set('limit', String(limit || 50));
         const res = await fetch(`/api/workflow/email-logs?${q.toString()}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) throw new Error(formatHttpError(res, `HTTP ${res.status}`));
         return res.json();
     },
     async emailLogDetail(batchNo) {
         const res = await fetch(`/api/workflow/email-logs/${encodeURIComponent(batchNo)}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) throw new Error(formatHttpError(res, `HTTP ${res.status}`));
         return res.json();
     }
 };

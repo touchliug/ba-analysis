@@ -65,10 +65,13 @@ public class WorkflowConfluenceService {
 
     private final Map<String, Entry> accumulationPool = new ConcurrentHashMap<>();
     private final Map<String, Entry> oiLongPool = new ConcurrentHashMap<>();
-    private final Map<String, Entry> retailShortPool = new ConcurrentHashMap<>();
+    /** 每次全量刷新时整体替换不可变快照，避免 clear+put 窗口期并发读到空池或半截池。 */
+    private volatile Map<String, Entry> retailShortPool = Map.of();
     private final Map<String, Long> lastConfluenceAlertAt = new ConcurrentHashMap<>();
     private final Map<String, Long> lastSuddenSurgeAlertAt = new ConcurrentHashMap<>();
 
+    private final Object confluenceAlertLock = new Object();
+    private final Object suddenSurgeAlertLock = new Object();
     private final Object digestLock = new Object();
     private volatile String lastDigestDate = "";
     private volatile long lastAlertSentAt = 0L;
@@ -113,25 +116,33 @@ public class WorkflowConfluenceService {
     /** 刷新每小时「散户空头拥挤」潜伏名单（4h 有效）。 */
     public void recordRetailShortSymbols(Set<String> symbols) {
         long now = clock.getAsLong();
-        retailShortPool.clear();
-        if (symbols == null || symbols.isEmpty()) return;
+        if (symbols == null || symbols.isEmpty()) {
+            retailShortPool = Map.of();
+            return;
+        }
+        Map<String, Entry> next = new LinkedHashMap<>();
         for (String sym : symbols) {
             if (sym != null && !sym.isBlank()) {
-                retailShortPool.put(sym, new Entry(now, 0.0, null, ""));
+                next.put(sym, new Entry(now, 0.0, null, ""));
             }
         }
+        retailShortPool = Map.copyOf(next);
     }
 
     /** 刷新每小时「散户空头拥挤」潜伏明细（4h 有效）。 */
     public void recordRetailShortMatches(List<SetupScanService.SetupMatch> matches) {
         long now = clock.getAsLong();
-        retailShortPool.clear();
-        if (matches == null || matches.isEmpty()) return;
+        if (matches == null || matches.isEmpty()) {
+            retailShortPool = Map.of();
+            return;
+        }
+        Map<String, Entry> next = new LinkedHashMap<>();
         for (SetupScanService.SetupMatch m : matches) {
             if (m.symbol() != null && !m.symbol().isBlank()) {
-                retailShortPool.put(m.symbol(), new Entry(now, m.price(), null, safe(m.note())));
+                next.put(m.symbol(), new Entry(now, m.price(), null, safe(m.note())));
             }
         }
+        retailShortPool = Map.copyOf(next);
     }
 
     /** 返回指定潜伏池的当前有效标的快照（按评分降序 / 币种排序）。 */
@@ -211,34 +222,36 @@ public class WorkflowConfluenceService {
         if (scanResults == null || scanResults.isEmpty() || !isMailAlertEnabled()) {
             return new EmailNotificationService.SendOutcome(false, "邮件未开启或无扫描结果");
         }
-        long now = clock.getAsLong();
-        pruneCooldown(lastConfluenceAlertAt, now);
+        synchronized (confluenceAlertLock) {
+            long now = clock.getAsLong();
+            pruneCooldown(lastConfluenceAlertAt, now);
 
-        Map<String, AlertItem> toNotify = new LinkedHashMap<>();
-        collectConfluenceItems(scanResults.get(SetupScanService.TYPE_VOLUME_SPIKE), "放量突破", now, toNotify);
-        collectConfluenceItems(scanResults.get(SetupScanService.TYPE_FLAG_BREAKOUT), "高位旗形", now, toNotify);
-        collectConfluenceItems(scanResults.get(SetupScanService.TYPE_PULLBACK_CONFIRM), "突破回踩", now, toNotify);
+            Map<String, AlertItem> toNotify = new LinkedHashMap<>();
+            collectConfluenceItems(scanResults.get(SetupScanService.TYPE_VOLUME_SPIKE), "放量突破", now, toNotify);
+            collectConfluenceItems(scanResults.get(SetupScanService.TYPE_FLAG_BREAKOUT), "高位旗形", now, toNotify);
+            collectConfluenceItems(scanResults.get(SetupScanService.TYPE_PULLBACK_CONFIRM), "突破回踩", now, toNotify);
 
-        if (toNotify.isEmpty()) {
-            return new EmailNotificationService.SendOutcome(false, "无新增 S级共振信号");
-        }
-
-        List<AlertItem> items = new ArrayList<>(toNotify.values());
-        boolean btcCrash = items.stream().anyMatch(i -> i.note() != null && i.note().contains("⚠️大盘急跌"));
-        String subject = String.format("[ba-analysis] %s🔥S级共振点火告警：共 %d 个潜伏池币种启动 (%s)",
-                btcCrash ? "[⚠️大盘急跌慎追] " : "",
-                items.size(), TIME_FMT.format(Instant.ofEpochMilli(now)));
-        String html = buildConfluenceAlertHtml(items, now, btcCrash);
-        EmailNotificationService.SendOutcome outcome =
-                emailService.sendHtmlEmail(subject, html, "S级共振告警",
-                        items.stream().map(AlertItem::symbol).toList(), items.size());
-        if (outcome.success()) {
-            lastAlertSentAt = now;
-            for (AlertItem item : items) {
-                lastConfluenceAlertAt.put(item.symbol(), now);
+            if (toNotify.isEmpty()) {
+                return new EmailNotificationService.SendOutcome(false, "无新增 S级共振信号");
             }
+
+            List<AlertItem> items = new ArrayList<>(toNotify.values());
+            boolean btcCrash = items.stream().anyMatch(i -> i.note() != null && i.note().contains("⚠️大盘急跌"));
+            String subject = String.format("[ba-analysis] %s🔥S级共振点火告警：共 %d 个潜伏池币种启动 (%s)",
+                    btcCrash ? "[⚠️大盘急跌慎追] " : "",
+                    items.size(), TIME_FMT.format(Instant.ofEpochMilli(now)));
+            String html = buildConfluenceAlertHtml(items, now, btcCrash);
+            EmailNotificationService.SendOutcome outcome =
+                    emailService.sendHtmlEmail(subject, html, "S级共振告警",
+                            items.stream().map(AlertItem::symbol).toList(), items.size());
+            if (outcome.success()) {
+                lastAlertSentAt = now;
+                for (AlertItem item : items) {
+                    lastConfluenceAlertAt.put(item.symbol(), now);
+                }
+            }
+            return outcome;
         }
-        return outcome;
     }
 
     /**
@@ -247,24 +260,70 @@ public class WorkflowConfluenceService {
      */
     public EmailNotificationService.SendOutcome notifySuddenSurgeIfAny(
             Map<String, SetupScanService.ScanResult> scanResults) {
+        return notifySuddenSurgeIfAny(scanResults, List.of());
+    }
+
+    /**
+     * 同上，额外接收未突破 20 日高点但满足平地首爆阈值的候选币种列表。
+     */
+    public EmailNotificationService.SendOutcome notifySuddenSurgeIfAny(
+            Map<String, SetupScanService.ScanResult> scanResults,
+            List<SetupScanService.SetupMatch> bottomSurgeCandidates) {
         var cfg = appProperties.getSetupScan().getSuddenSurge();
-        if (scanResults == null || scanResults.isEmpty() || !isMailAlertEnabled()
-                || cfg == null || !cfg.isEnabled()) {
+        if (!isMailAlertEnabled() || cfg == null || !cfg.isEnabled()) {
             return new EmailNotificationService.SendOutcome(false, "突发异动快报未开启或无扫描结果");
         }
-        SetupScanService.ScanResult spikeResult = scanResults.get(SetupScanService.TYPE_VOLUME_SPIKE);
-        if (spikeResult == null || spikeResult.matches() == null || spikeResult.matches().isEmpty()) {
+        SetupScanService.ScanResult spikeResult = scanResults == null
+                ? null : scanResults.get(SetupScanService.TYPE_VOLUME_SPIKE);
+        List<SetupScanService.SetupMatch> primary =
+                (spikeResult != null && spikeResult.matches() != null) ? spikeResult.matches() : List.of();
+        List<SetupScanService.SetupMatch> extra =
+                bottomSurgeCandidates != null ? bottomSurgeCandidates : List.of();
+        if (primary.isEmpty() && extra.isEmpty()) {
             return new EmailNotificationService.SendOutcome(false, "无新增突发异动信号");
         }
 
-        long now = clock.getAsLong();
-        pruneCooldown(lastSuddenSurgeAlertAt, now);
+        synchronized (suddenSurgeAlertLock) {
+            long now = clock.getAsLong();
+            pruneCooldown(lastSuddenSurgeAlertAt, now);
 
-        double minChange = cfg.getMinChangePercent() / 100.0;
-        List<AlertItem> items = new ArrayList<>();
-        for (SetupScanService.SetupMatch m : spikeResult.matches()) {
+            double minChange = cfg.getMinChangePercent() / 100.0;
+            Map<String, AlertItem> bySymbol = new LinkedHashMap<>();
+            collectSuddenSurgeItems(primary, minChange, cfg, now, bySymbol);
+            collectSuddenSurgeItems(extra, minChange, cfg, now, bySymbol);
+
+            if (bySymbol.isEmpty()) {
+                return new EmailNotificationService.SendOutcome(false, "无新增突发异动信号");
+            }
+            List<AlertItem> items = new ArrayList<>(bySymbol.values());
+
+            boolean btcCrash = items.stream().anyMatch(i -> i.note() != null && i.note().contains("⚠️大盘急跌"));
+            String subject = String.format("[ba-analysis] %s⚡突发异动快报：共 %d 个合约放量暴涨 (%s)",
+                    btcCrash ? "[⚠️大盘急跌慎追] " : "",
+                    items.size(), TIME_FMT.format(Instant.ofEpochMilli(now)));
+            String html = buildSuddenSurgeAlertHtml(items, now, btcCrash);
+            EmailNotificationService.SendOutcome outcome =
+                    emailService.sendHtmlEmail(subject, html, "突发异动快报",
+                            items.stream().map(AlertItem::symbol).toList(), items.size());
+            if (outcome.success()) {
+                lastAlertSentAt = now;
+                for (AlertItem item : items) {
+                    lastSuddenSurgeAlertAt.put(item.symbol(), now);
+                }
+            }
+            return outcome;
+        }
+    }
+
+    private void collectSuddenSurgeItems(List<SetupScanService.SetupMatch> matches, double minChange,
+                                         AppProperties.SuddenSurgeConfig cfg, long now,
+                                         Map<String, AlertItem> out) {
+        for (SetupScanService.SetupMatch m : matches) {
+            if (out.containsKey(m.symbol())) continue;
             // 命中潜伏池的标的已由 S级共振告警 负责推送，避免同一扫描周期重复发两封邮件
-            if (m.note() != null && m.note().startsWith("[🔥")) continue;
+            if ((m.note() != null && m.note().startsWith("[🔥")) || !getLatentSources(m.symbol()).isEmpty()) {
+                continue;
+            }
             Long lastAt = lastSuddenSurgeAlertAt.get(m.symbol());
             if (lastAt != null && now - lastAt < ALERT_COOLDOWN_MS) continue;
             if (m.changePercent() < minChange) continue;
@@ -272,28 +331,9 @@ public class WorkflowConfluenceService {
             if (m.quoteVolume24h() < cfg.getMinQuoteVolume24h()) continue;
 
             String tag = String.format("量 %.0fx · 1h %+.1f%%", m.volumeRatio(), m.changePercent() * 100);
-            items.add(new AlertItem(m.symbol(), "放量首爆", tag, m.price(),
+            out.put(m.symbol(), new AlertItem(m.symbol(), "放量首爆", tag, m.price(),
                     m.changePercent(), m.riskReward(), safe(m.note())));
         }
-        if (items.isEmpty()) {
-            return new EmailNotificationService.SendOutcome(false, "无新增突发异动信号");
-        }
-
-        boolean btcCrash = items.stream().anyMatch(i -> i.note() != null && i.note().contains("⚠️大盘急跌"));
-        String subject = String.format("[ba-analysis] %s⚡突发异动快报：共 %d 个合约放量暴涨 (%s)",
-                btcCrash ? "[⚠️大盘急跌慎追] " : "",
-                items.size(), TIME_FMT.format(Instant.ofEpochMilli(now)));
-        String html = buildSuddenSurgeAlertHtml(items, now, btcCrash);
-        EmailNotificationService.SendOutcome outcome =
-                emailService.sendHtmlEmail(subject, html, "突发异动快报",
-                        items.stream().map(AlertItem::symbol).toList(), items.size());
-        if (outcome.success()) {
-            lastAlertSentAt = now;
-            for (AlertItem item : items) {
-                lastSuddenSurgeAlertAt.put(item.symbol(), now);
-            }
-        }
-        return outcome;
     }
 
     private void collectConfluenceItems(SetupScanService.ScanResult r, String triggerTitle,

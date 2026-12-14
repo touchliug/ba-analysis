@@ -56,10 +56,14 @@ public class EmailLogService {
                             boolean success, String sendMessage, String htmlBody, long createdAt) {
     }
 
+    private static final long KEEP_DAYS_MS = 90L * 86_400_000L;
+    private static final long PRUNE_INTERVAL_MS = 86_400_000L;
+
     private final JdbcTemplate jdbc;
     private final LongSupplier clock;
     private final AtomicInteger seq = new AtomicInteger(0);
     private volatile boolean tableReady = false;
+    private volatile long lastPrunedAt = 0L;
 
     @Autowired
     public EmailLogService(JdbcTemplate jdbc) {
@@ -105,6 +109,7 @@ public class EmailLogService {
         try {
             ensureTable();
             String symJoined = (symbols == null || symbols.isEmpty()) ? "" : String.join(",", symbols);
+            long now = clock.getAsLong();
             jdbc.update("""
                     INSERT INTO email_push_log
                     (batch_no, scene, subject, recipients, symbols, matched_count, success, send_message, html_body, created_at)
@@ -119,67 +124,91 @@ public class EmailLogService {
                     success ? 1 : 0,
                     truncate(sendMessage, 512),
                     htmlBody,
-                    clock.getAsLong());
+                    now);
+            pruneOldLogsIfDue(now);
         } catch (Exception e) {
             log.warn("Failed to persist email push log (batchNo={}): {}", batchNo, e.getMessage());
         }
     }
 
+    private void pruneOldLogsIfDue(long now) {
+        if (now - lastPrunedAt < PRUNE_INTERVAL_MS) return;
+        lastPrunedAt = now;
+        try {
+            int deleted = jdbc.update("DELETE FROM email_push_log WHERE created_at < ?", now - KEEP_DAYS_MS);
+            if (deleted > 0) {
+                log.info("Pruned {} old email_push_log rows (>90 days)", deleted);
+            }
+        } catch (Exception e) {
+            log.debug("Skip pruning old email_push_log rows: {}", e.getMessage());
+        }
+    }
+
     public List<LogSummary> list(String scene, String keyword, int limit) {
         if (jdbc == null) return List.of();
-        ensureTable();
-        int lim = Math.min(Math.max(limit, 1), 200);
-        StringBuilder sql = new StringBuilder(
-                "SELECT id, batch_no, scene, subject, recipients, symbols, matched_count, "
-                        + "success, send_message, created_at FROM email_push_log WHERE 1=1");
-        List<Object> args = new ArrayList<>();
-        if (scene != null && !scene.isBlank() && !"ALL".equalsIgnoreCase(scene)) {
-            sql.append(" AND scene = ?");
-            args.add(scene.trim());
-        }
-        if (keyword != null && !keyword.isBlank()) {
-            String like = "%" + keyword.trim() + "%";
-            sql.append(" AND (batch_no LIKE ? OR symbols LIKE ? OR subject LIKE ?)");
-            args.add(like);
-            args.add(like);
-            args.add(like);
-        }
-        sql.append(" ORDER BY created_at DESC, id DESC LIMIT ?");
-        args.add(lim);
+        try {
+            ensureTable();
+            int lim = Math.min(Math.max(limit, 1), 200);
+            StringBuilder sql = new StringBuilder(
+                    "SELECT id, batch_no, scene, subject, recipients, symbols, matched_count, "
+                            + "success, send_message, created_at FROM email_push_log WHERE 1=1");
+            List<Object> args = new ArrayList<>();
+            if (scene != null && !scene.isBlank() && !"ALL".equalsIgnoreCase(scene)) {
+                sql.append(" AND scene = ?");
+                args.add(scene.trim());
+            }
+            if (keyword != null && !keyword.isBlank()) {
+                String like = "%" + keyword.trim() + "%";
+                sql.append(" AND (batch_no LIKE ? OR symbols LIKE ? OR subject LIKE ?)");
+                args.add(like);
+                args.add(like);
+                args.add(like);
+            }
+            sql.append(" ORDER BY created_at DESC, id DESC LIMIT ?");
+            args.add(lim);
 
-        return jdbc.query(sql.toString(), (rs, rowNum) -> new LogSummary(
-                rs.getLong("id"),
-                rs.getString("batch_no"),
-                rs.getString("scene"),
-                rs.getString("subject"),
-                rs.getString("recipients"),
-                rs.getString("symbols"),
-                rs.getInt("matched_count"),
-                rs.getInt("success") == 1,
-                rs.getString("send_message"),
-                rs.getLong("created_at")), args.toArray());
+            return jdbc.query(sql.toString(), (rs, rowNum) -> new LogSummary(
+                    rs.getLong("id"),
+                    rs.getString("batch_no"),
+                    rs.getString("scene"),
+                    rs.getString("subject"),
+                    rs.getString("recipients"),
+                    rs.getString("symbols"),
+                    rs.getInt("matched_count"),
+                    rs.getInt("success") == 1,
+                    rs.getString("send_message"),
+                    rs.getLong("created_at")), args.toArray());
+        } catch (Exception e) {
+            log.warn("Failed to query email_push_log list (check DB permissions or table): {}", e.getMessage());
+            return List.of();
+        }
     }
 
     public LogDetail detail(String batchNo) {
         if (jdbc == null || batchNo == null || batchNo.isBlank()) return null;
-        ensureTable();
-        List<LogDetail> rows = jdbc.query(
-                "SELECT id, batch_no, scene, subject, recipients, symbols, matched_count, "
-                        + "success, send_message, html_body, created_at FROM email_push_log WHERE batch_no = ?",
-                (rs, rowNum) -> new LogDetail(
-                        rs.getLong("id"),
-                        rs.getString("batch_no"),
-                        rs.getString("scene"),
-                        rs.getString("subject"),
-                        rs.getString("recipients"),
-                        rs.getString("symbols"),
-                        rs.getInt("matched_count"),
-                        rs.getInt("success") == 1,
-                        rs.getString("send_message"),
-                        rs.getString("html_body"),
-                        rs.getLong("created_at")),
-                batchNo.trim());
-        return rows.isEmpty() ? null : rows.get(0);
+        try {
+            ensureTable();
+            List<LogDetail> rows = jdbc.query(
+                    "SELECT id, batch_no, scene, subject, recipients, symbols, matched_count, "
+                            + "success, send_message, html_body, created_at FROM email_push_log WHERE batch_no = ?",
+                    (rs, rowNum) -> new LogDetail(
+                            rs.getLong("id"),
+                            rs.getString("batch_no"),
+                            rs.getString("scene"),
+                            rs.getString("subject"),
+                            rs.getString("recipients"),
+                            rs.getString("symbols"),
+                            rs.getInt("matched_count"),
+                            rs.getInt("success") == 1,
+                            rs.getString("send_message"),
+                            rs.getString("html_body"),
+                            rs.getLong("created_at")),
+                    batchNo.trim());
+            return rows.isEmpty() ? null : rows.get(0);
+        } catch (Exception e) {
+            log.warn("Failed to query email_push_log detail (batchNo={}): {}", batchNo, e.getMessage());
+            return null;
+        }
     }
 
     private void ensureTable() {

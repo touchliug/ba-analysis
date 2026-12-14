@@ -286,10 +286,10 @@ public class StageService {
 
     private record CachedSeries(long at, Map<String, List<Day>> data) {}
 
-    /** 一次加载全市场 × 120 天要几十秒，页面每切一次都要读，故做 60 秒缓存。 */
+    /** 一次加载全市场 × 120 天要几十秒，日线指标变化慢，缓存 10 分钟避免频繁冷加载。 */
     private volatile CachedSeries seriesCache;
 
-    private static final long SERIES_TTL_MS = 60_000L;
+    private static final long SERIES_TTL_MS = 600_000L;
 
     /** 冷加载单飞: 过期瞬间只允许一个线程查库, 其余线程等待并复用结果。 */
     private final Object seriesLock = new Object();
@@ -334,8 +334,8 @@ public class StageService {
     private Map<String, List<Day>> loadFromDb() {
         long since = System.currentTimeMillis() - (long) LOOKBACK * DAY;
 
-        Set<String> delisted = new HashSet<>(jdbc.queryForList(
-                "SELECT symbol FROM symbols WHERE status <> 'TRADING'", String.class));
+        Set<String> allowed = new HashSet<>(jdbc.queryForList(
+                "SELECT symbol FROM symbols WHERE status='TRADING' AND quote_asset='USDT'", String.class));
 
         Map<String, List<double[]>> k = new HashMap<>();
         jdbc.query("SELECT symbol, open_time, CAST(`close` AS DECIMAL(30,10)) c, CAST(high AS DECIMAL(30,10)) h, "
@@ -343,7 +343,7 @@ public class StageService {
                  + "FROM klines WHERE `interval`='1d' AND open_time >= ? ORDER BY symbol, open_time",
                 rs -> {
                     String sym = rs.getString("symbol");
-                    if (delisted.contains(sym)) return;
+                    if (!allowed.isEmpty() && !allowed.contains(sym)) return;
                     k.computeIfAbsent(sym, x -> new ArrayList<>())
                             .add(new double[]{rs.getLong("open_time"), rs.getDouble("c"), rs.getDouble("h"),
                                     rs.getDouble("l"), rs.getDouble("v")});
@@ -359,18 +359,15 @@ public class StageService {
                             .put(rs.getLong("t"), ((Number) v).doubleValue());
                 }, since);
 
-        // 资金费率: 在 SQL 里按天聚合。库里是 8h 一条, 120 天 × 522 币约 18 万行,
-        // 全量传回 Java 再聚合明显慢于让 MySQL 做 GROUP BY。
-        Map<String, Map<Long, double[]>> fr = new HashMap<>();
+        // 资金费率: 在 SQL 里按天聚合 (AVG)。
+        Map<String, Map<Long, Double>> fr = new HashMap<>();
         jdbc.query("SELECT symbol, (funding_time DIV ?) * ? AS day, "
-                 + "AVG(CAST(funding_rate AS DECIMAL(20,10))) r, COUNT(*) n "
+                 + "AVG(CAST(funding_rate AS DECIMAL(20,10))) r "
                  + "FROM funding_rate WHERE funding_time >= ? GROUP BY symbol, day",
                 rs -> {
                     long dayKey = rs.getLong("day");
-                    double[] acc = fr.computeIfAbsent(rs.getString("symbol"), x -> new HashMap<>())
-                            .computeIfAbsent(dayKey, x -> new double[2]);
-                    acc[0] = rs.getDouble("r") * rs.getInt("n");
-                    acc[1] = rs.getInt("n");
+                    fr.computeIfAbsent(rs.getString("symbol"), x -> new HashMap<>())
+                            .put(dayKey, rs.getDouble("r"));
                 }, DAY, DAY, since);
 
         // 多空比只用到"当前值"(分类与筛选都不对它做 z-score), 因此只取最近 3 天, 不跟着 120 天窗口走。
@@ -398,11 +395,11 @@ public class StageService {
             for (double[] b : bars) {
                 long dayKey = (long) b[0] / DAY * DAY;
                 Double oiv = oi.getOrDefault(sym, Map.of()).get(dayKey);
-                double[] facc = fr.getOrDefault(sym, Map.of()).getOrDefault(dayKey, null);
+                Double frv = fr.getOrDefault(sym, Map.of()).get(dayKey);
                 double[] lacc = lsr.getOrDefault(sym, Map.of()).getOrDefault(dayKey, null);
                 days.add(new Day((long) b[0], b[1], b[2], b[3], b[4],
                         oiv == null ? Double.NaN : oiv,
-                        facc == null ? Double.NaN : facc[0] / facc[1],
+                        frv == null ? Double.NaN : frv,
                         lacc == null ? Double.NaN : lacc[0],
                         lacc == null ? Double.NaN : lacc[1]));
             }

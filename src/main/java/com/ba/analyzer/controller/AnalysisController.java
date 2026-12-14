@@ -4,8 +4,10 @@ import com.ba.analyzer.analysis.Analyzer;
 import com.ba.analyzer.model.AnalysisReport;
 import com.ba.analyzer.scheduler.AnalysisScheduler;
 import com.ba.analyzer.service.SymbolService;
-import lombok.RequiredArgsConstructor;
+import com.ba.analyzer.service.WorkflowConfluenceService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -30,7 +32,6 @@ import java.util.concurrent.atomic.AtomicLong;
 @Slf4j
 @RestController
 @RequestMapping("/api/analysis")
-@RequiredArgsConstructor
 public class AnalysisController {
 
     private static final long RATE_LIMIT_MS = 10_000L;
@@ -38,7 +39,33 @@ public class AnalysisController {
     private final List<Analyzer> analyzers;
     private final AnalysisScheduler analysisScheduler;
     private final SymbolService symbolService;
+    private final WorkflowConfluenceService workflowConfluenceService;
     private final Map<String, AtomicLong> lastSyncTime = new ConcurrentHashMap<>();
+
+    @Autowired
+    public AnalysisController(List<Analyzer> analyzers,
+                              AnalysisScheduler analysisScheduler,
+                              SymbolService symbolService,
+                              ObjectProvider<WorkflowConfluenceService> workflowConfluenceProvider) {
+        this(analyzers, analysisScheduler, symbolService,
+                workflowConfluenceProvider == null ? null : workflowConfluenceProvider.getIfAvailable());
+    }
+
+    public AnalysisController(List<Analyzer> analyzers,
+                              AnalysisScheduler analysisScheduler,
+                              SymbolService symbolService) {
+        this(analyzers, analysisScheduler, symbolService, (WorkflowConfluenceService) null);
+    }
+
+    AnalysisController(List<Analyzer> analyzers,
+                       AnalysisScheduler analysisScheduler,
+                       SymbolService symbolService,
+                       WorkflowConfluenceService workflowConfluenceService) {
+        this.analyzers = analyzers;
+        this.analysisScheduler = analysisScheduler;
+        this.symbolService = symbolService;
+        this.workflowConfluenceService = workflowConfluenceService;
+    }
 
     @GetMapping("/list")
     public ResponseEntity<List<String>> listAnalyzers() {
@@ -113,6 +140,9 @@ public class AnalysisController {
             List<String> symbols = symbolService.getSymbolNames();
             AnalysisReport report = analyzer.analyze(symbols, params);
             analysisScheduler.getLatestReports().put(report.getAnalysisType(), report);
+            if (workflowConfluenceService != null) {
+                workflowConfluenceService.recordDailyReport(report);
+            }
             return ResponseEntity.ok(report);
         } catch (Exception e) {
             log.error("Sync run failed: {}", name, e);

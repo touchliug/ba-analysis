@@ -19,6 +19,7 @@ public class AppProperties {
     private HourlyScanConfig hourlyScan = new HourlyScanConfig();
     private FourHourAlertConfig fourHourAlert = new FourHourAlertConfig();
     private SetupScanConfig setupScan = new SetupScanConfig();
+    private AuthConfig auth = new AuthConfig();
 
     /** 原币安客户端时代的并发配置, 拆分后只剩 historyBufferDays 被分析器使用。 */
     @Data
@@ -416,6 +417,14 @@ public class AppProperties {
         private double minVolumeMultiple = 15.0;
         /** 24h 成交额下限 (USDT)。 */
         private double minQuoteVolume24h = 3_000_000;
+    }
+
+    @Data
+    public static class AuthConfig {
+        /** 管理员用户名（HTTP Basic Auth 使用）。 */
+        private String username = "admin";
+        /** 管理员口令（为空时不启用鉴权；建议公网部署时通过 ADMIN_PASSWORD 环境变量注入）。 */
+        private String password = "";
     }
 
     @Data

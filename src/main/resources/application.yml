@@ -84,7 +84,7 @@ binance:
       volume-surge-ratio: 1.0
 
     bullish-accumulation:
-      enabled: false
+      enabled: true
       lookback-days: 60
       min-score: 65
       min-wave-rise-percent: 40.0
@@ -98,7 +98,7 @@ binance:
 
     # 见顶做空: 连涨N天后首根阴线(已收盘), 次日开盘做空
     first-yin-day:
-      enabled: false
+      enabled: true
       days: 3
       min-total-rise-percent: 15
       min-yin-drop-percent: 2.0
@@ -122,7 +122,7 @@ binance:
 
     # 合并原 持仓量连增 + 价涨仓增: 仓增价不跟, 价稳/升偏多、价跌偏空
     oi-divergence:
-      enabled: false
+      enabled: true
       days: 5
       min-oi-rise-percent: 15
       min-oi-up-days: 4
@@ -269,6 +269,11 @@ binance:
       min-oi-change24h-percent: -5
       max-price-drop24h-percent: 8
       max-price-drop6h-percent: 3
+
+  auth:
+    # 留空不启用鉴权；公网部署建议在 .env 设置 ADMIN_PASSWORD，保护写操作/邮件历史/强刷接口
+    username: ${ADMIN_USERNAME:admin}
+    password: ${ADMIN_PASSWORD:}
 
   report:
     dir: ./reports

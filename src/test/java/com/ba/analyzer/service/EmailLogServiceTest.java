@@ -58,4 +58,14 @@ class EmailLogServiceTest {
         assertThat(rows.get(0).symbols()).contains("ZETAUSDT");
         assertThat(ddlCount.get()).isZero();
     }
+
+    @Test
+    void degradesGracefullyOnDatabaseFailureWhenQueryingLogs() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        org.mockito.Mockito.doThrow(new RuntimeException("read-only user")).when(jdbc).execute(anyString());
+        EmailLogService service = new EmailLogService(jdbc, () -> 1_796_957_100_000L);
+
+        assertThat(service.list("ALL", "", 20)).isEmpty();
+        assertThat(service.detail("SC-20261211-104500-01")).isNull();
+    }
 }

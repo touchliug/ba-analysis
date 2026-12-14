@@ -143,6 +143,8 @@ public class SetupScanService {
     private final ReentrantLock scanLock = new ReentrantLock();
     /** 已完成的整轮扫描次数，用于合并并发刷新。 */
     private volatile long scanCount;
+    /** 底部平地首爆候选（不强制要求突破 20 日高点，供突发异动快报使用）。 */
+    private volatile List<SetupMatch> lastSuddenSurgeCandidates = List.of();
 
     @Autowired
     public SetupScanService(DataFetchService dataFetchService, SymbolService symbolService,
@@ -224,6 +226,11 @@ public class SetupScanService {
         }
     }
 
+    /** 返回最近一次扫描捕捉到的平地突发暴涨候选（不要求已突破 20 日高点）。 */
+    public List<SetupMatch> getLastSuddenSurgeCandidates() {
+        return lastSuddenSurgeCandidates;
+    }
+
     /** 无锁读取当前内存缓存快照（不触发扫描、不阻塞，供工作流总览页使用）。 */
     public ScanResult peekCached(String type) {
         return slots.get(normalizeType(type));
@@ -278,6 +285,7 @@ public class SetupScanService {
         List<SetupMatch> flags = new ArrayList<>();
         List<SetupMatch> pullbacks = new ArrayList<>();
         List<SetupMatch> retails = new ArrayList<>();
+        List<SetupMatch> suddenSurges = new ArrayList<>();
 
         double btc1hChg = Double.NaN;
         double btc24hChg = Double.NaN;
@@ -310,6 +318,7 @@ public class SetupScanService {
                     qv24, startedAt, btc1hChg, btcCrash);
             try {
                 addIfPresent(spikes, detectVolumeSpike(ctx, cfg.getVolumeSpike()));
+                addIfPresent(suddenSurges, detectSuddenSurge(ctx, cfg.getVolumeSpike(), cfg.getSuddenSurge()));
                 addIfPresent(flags, detectFlagBreakout(ctx, cfg.getFlagBreakout()));
                 addIfPresent(pullbacks, detectPullbackConfirm(ctx, cfg.getPullbackConfirm()));
                 addIfPresent(retails, detectRetailShort(ctx, cfg.getRetailShort()));
@@ -349,6 +358,7 @@ public class SetupScanService {
                 result(startedAt, TYPE_PULLBACK_CONFIRM, symbols.size(), pullbacks));
         results.put(TYPE_RETAIL_SHORT, result(startedAt, TYPE_RETAIL_SHORT, symbols.size(), retails));
         slots.putAll(results);
+        lastSuddenSurgeCandidates = List.copyOf(suddenSurges);
         scanCount++;
 
         log.info("setup scan: symbols={} spike={} flag={} pullback={} retailShort={} elapsed={}ms",
@@ -436,6 +446,61 @@ public class SetupScanService {
                 close > hi ? "破 " + cfg.getBreakoutDays() + " 日高" : "20 日高",
                 hi, oiNote, takerNote, btcNote, chaseWarn);
         return new SetupMatch(c.symbol(), close, change, 0, mult, 0, hi, stop, target, rr,
+                oiChg, 0, 0, c.funding(), c.quoteVolume24h(), trig.getCloseTime(), 1, note);
+    }
+
+    /**
+     * 平地突发暴涨检测（供 ⚡突发异动快报 使用）：不强制要求突破 20 日高点，
+     * 避免底部深跌后平地拉出 +15%~50% 首根巨量阳线在进入快报前被 20 日高点条件刷掉。
+     */
+    private SetupMatch detectSuddenSurge(Ctx c,
+                                         AppProperties.VolumeSpikeConfig spikeCfg,
+                                         AppProperties.SuddenSurgeConfig surgeCfg) {
+        if (surgeCfg == null || !surgeCfg.isEnabled()) return null;
+        if (c.quoteVolume24h() < surgeCfg.getMinQuoteVolume24h()) return null;
+        List<KlineData> h = c.h1();
+        int last = h.size() - 1;
+        if (last < spikeCfg.getAvgBars()) return null;
+
+        KlineData trig = h.get(last);
+        if (trig.getOpenPrice() <= 0) return null;
+        double change = trig.getClosePrice() / trig.getOpenPrice() - 1;
+        if (change < surgeCfg.getMinChangePercent() / 100.0) return null;
+
+        double trigRange = trig.getHighPrice() - trig.getLowPrice();
+        double closePos = trigRange > 0 ? (trig.getClosePrice() - trig.getLowPrice()) / trigRange : 1.0;
+        if (spikeCfg.getMinClosePosition() > 0 && closePos < spikeCfg.getMinClosePosition()) return null;
+
+        double avg = avgQuoteVolume(h, last - spikeCfg.getAvgBars(), last);
+        if (avg <= 0) return null;
+        double mult = trig.getQuoteVolume() / avg;
+        if (mult < surgeCfg.getMinVolumeMultiple()) return null;
+
+        double takerBuy = parseDoubleSafe(trig.getTakerBuyQuoteAssetVolume());
+        double takerRatio = (takerBuy > 0 && trig.getQuoteVolume() > 0 && takerBuy <= trig.getQuoteVolume())
+                ? takerBuy / trig.getQuoteVolume() : Double.NaN;
+        if (Double.isFinite(takerRatio) && spikeCfg.getMinTakerBuyRatio() > 0
+                && takerRatio < spikeCfg.getMinTakerBuyRatio()) {
+            return null;
+        }
+
+        double close = trig.getClosePrice();
+        double stop = trig.getLowPrice();
+        double barMove = Math.max(close - trig.getOpenPrice(), 0);
+        double target = close + Math.max(barMove, close * 0.10);
+        double rr = riskReward(close, stop, target);
+
+        double oiChgRaw = oiChange24h(c.oi(), OI_TOLERANCE_MS);
+        double oiChg = Double.isFinite(oiChgRaw) ? oiChgRaw : 0.0;
+        String oiNote = Double.isFinite(oiChgRaw) ? String.format(Locale.ROOT, " · OI24h %+.1f%%", oiChgRaw * 100) : "";
+        String takerNote = Double.isFinite(takerRatio) ? String.format(Locale.ROOT, " · 买盘 %.0f%%", takerRatio * 100) : "";
+        String btcNote = c.btcCrash()
+                ? " · ⚠️大盘急跌慎追"
+                : (Double.isFinite(c.btc1hChange()) && c.btc1hChange() <= -0.005) ? " · 逆势抗跌" : "";
+        String note = String.format(Locale.ROOT,
+                "1h %+.1f%% · 量 %.0fx · 平地首爆%s%s%s",
+                change * 100, mult, oiNote, takerNote, btcNote);
+        return new SetupMatch(c.symbol(), close, change, 0, mult, 0, close, stop, target, rr,
                 oiChg, 0, 0, c.funding(), c.quoteVolume24h(), trig.getCloseTime(), 1, note);
     }
 

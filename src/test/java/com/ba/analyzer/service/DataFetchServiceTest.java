@@ -153,6 +153,29 @@ class DataFetchServiceTest {
         assertEquals(-0.0012, rates.get("FRESHUSDT"), 1e-9);
     }
 
+    @Test
+    void reusesCachedOpenInterestWhenSmallerWindowIsRequested() {
+        List<OpenInterestData> list = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            OpenInterestData o = new OpenInterestData();
+            o.setSymbol("BTCUSDT");
+            o.setTimestamp(i * 86_400_000L);
+            o.setSumOpenInterest(String.valueOf(100 + i));
+            list.add(o);
+        }
+        when(dataStore.getOpenInterestBatch(anyList(), eq("1d"), eq(6), anyLong()))
+                .thenReturn(Map.of("BTCUSDT", list));
+
+        Map<String, List<OpenInterestData>> first =
+                dataFetchService.fetchOpenInterestHistoryBatch(List.of("BTCUSDT"), 6);
+        Map<String, List<OpenInterestData>> second =
+                dataFetchService.fetchOpenInterestHistoryBatch(List.of("BTCUSDT"), 3);
+
+        assertEquals(6, first.get("BTCUSDT").size());
+        assertEquals(3, second.get("BTCUSDT").size());
+        verify(dataStore, times(1)).getOpenInterestBatch(anyList(), eq("1d"), eq(6), anyLong());
+    }
+
     private static List<KlineData> klines(int count) {
         long day = 86_400_000L;
         List<KlineData> klines = new ArrayList<>();

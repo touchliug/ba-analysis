@@ -121,7 +121,7 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
             Map<String, List<KlineData>> klineMap,
             Map<String, List<OpenInterestData>> oiHistoryMap,
             Map<String, Object> params) {
-        int days = (int) params.get("days");
+        int days = Math.max(1, (int) params.get("days"));
         int minScore = (int) params.get("minScore");
         double maxPriceDeclinePercent = (double) params.get("maxPriceDeclinePercent");
         int oiConsecutiveDays = (int) params.get("oiConsecutiveDays");
@@ -159,14 +159,11 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
             // === Gate 2: Drawdown filter (not in free-fall) ===
             // 基准取「窗口内除当日外」的最高价: 当日盘中插针不算回撤
             // (旧实现含当日最高价, 大涨日/长上影会把自己算成回撤而淘汰)
-            double windowHigh = recentKlines.stream().mapToDouble(KlineData::getHighPrice).max().orElse(startPrice);
             double priorHigh = recentKlines.subList(0, recentKlines.size() - 1).stream()
                     .mapToDouble(KlineData::getHighPrice).max().orElse(startPrice);
             double drawdown = priorHigh > 0 ? Math.max(0, (priorHigh - endPrice) / priorHigh * 100) : 0;
             if (drawdown > maxDrawdownPercent) continue;
 
-            double maxHigh = windowHigh;
-            double minLow = recentKlines.stream().mapToDouble(KlineData::getLowPrice).min().orElse(0);
             List<KlineData> historicalKlines = klines.subList(0, klines.size() - days);
 
             // Pre-compute commonly used values: 蓄力期与最新起爆根严格解耦，避免单根已暴涨大阳线自拉吃货比变成事后追高
@@ -175,30 +172,51 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
                     ? recentKlines.subList(0, recentKlines.size() - 1) : recentKlines;
             double priorAvgVol = accumKlines.stream().mapToDouble(KlineData::getQuoteVolume).average().orElse(0);
             double volExpansion = priorAvgVol > 0 ? latest.getQuoteVolume() / priorAvgVol : 1.0;
-            double silentRatio = calcSilentBuyerRatio(accumKlines);
+            SilentBuyerResult silentRes = calcSilentBuyerRatio(accumKlines);
+            double silentRatio = silentRes.ratio;
 
             // ========================
-            // S — 吃货比 (0-30): 最强预测因子 r=+0.239
+            // S — 吃货比 (0-30): 按口径自适应分档（taker_buy_quote 真实主动买卖比分布远窄于阴阳线成交额比）
             // ========================
             int sScore;
-            if (silentRatio > 2.5) sScore = 30;
-            else if (silentRatio >= 2.0) sScore = 25;
-            else if (silentRatio >= silentBuyerRatioThreshold) sScore = 20;
-            else if (silentRatio >= 1.0) sScore = 10;
-            else sScore = 0;
+            if (silentRes.usedTakerFlow) {
+                if (silentRatio >= 1.20) sScore = 30;
+                else if (silentRatio >= 1.12) sScore = 25;
+                else if (silentRatio >= 1.05) sScore = 20;
+                else if (silentRatio >= 1.00) sScore = 10;
+                else sScore = 0;
+            } else {
+                double tier30 = Math.max(2.5, silentBuyerRatioThreshold * 1.9);
+                double tier25 = Math.max(2.0, silentBuyerRatioThreshold * 1.5);
+                if (silentRatio > tier30) sScore = 30;
+                else if (silentRatio >= tier25) sScore = 25;
+                else if (silentRatio >= silentBuyerRatioThreshold) sScore = 20;
+                else if (silentRatio >= 1.0 && silentBuyerRatioThreshold <= 1.0) sScore = 10;
+                else if (silentRatio >= 1.0) sScore = 10;
+                else sScore = 0;
+            }
 
             // ========================
-            // V — 量能扩张 (0-25): 第二强因子 r=+0.221
+            // V — 量能扩张 (0-25): 仅对收阳放量加分，避免放量暴跌阴线拿满量能分
             // ========================
+            boolean latestBullish = latest.getClosePrice() > latest.getOpenPrice();
             int vScore;
-            if (volExpansion >= 3.0) vScore = 25;
-            else if (volExpansion >= 2.0) vScore = 20;
-            else if (volExpansion >= volumeExpansionRatio) vScore = 15;
-            else if (volExpansion >= 1.2) vScore = 8;
-            else vScore = 0;
+            if (!latestBullish) {
+                vScore = 0;
+            } else if (volExpansion >= Math.max(3.0, volumeExpansionRatio * 2.0)) {
+                vScore = 25;
+            } else if (volExpansion >= Math.max(2.0, volumeExpansionRatio * 1.3)) {
+                vScore = 20;
+            } else if (volExpansion >= volumeExpansionRatio) {
+                vScore = 15;
+            } else if (volExpansion >= 1.2) {
+                vScore = 8;
+            } else {
+                vScore = 0;
+            }
 
             // ========================
-            // B — 起爆K线 (0-20): 大实体+高收盘+放量 = 临界爆发
+            // B — 起爆K线 (0-20): 必须收阳，大实体+高收盘+放量 = 临界爆发
             // ========================
             double latestRange = latest.getHighPrice() - latest.getLowPrice();
             double latestBody = Math.abs(latest.getClosePrice() - latest.getOpenPrice());
@@ -207,16 +225,17 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
             double bodyRatio = latestRange > 0 ? latestBody / latestRange : 0;
 
             int bScore;
-            if (bodyRatio >= 0.5 && latestClosePos >= 0.7 && volExpansion >= 2.0) bScore = 20;
+            if (!latestBullish) bScore = 0;
+            else if (bodyRatio >= 0.5 && latestClosePos >= 0.7 && volExpansion >= 2.0) bScore = 20;
             else if (bodyRatio >= 0.5 && latestClosePos >= 0.6) bScore = 12;
-            else if (bodyRatio >= 0.4) bScore = 6;
+            else if (bodyRatio >= 0.4 && latestClosePos >= 0.5) bScore = 6;
             else bScore = 0;
 
             // ========================
             // O — OI蓄力 (0-15): 加分项, 数据覆盖有限
             // ========================
             List<OpenInterestData> oiHistory = alignFreshOi(oiHistoryMap.get(symbol), latest.getCloseTime());
-            int oScore = calcOiScore(oiHistory, oiConsecutiveDays, priceChange);
+            int oScore = calcOiScore(oiHistory, oiConsecutiveDays);
 
             // ========================
             // P — 价格位置 (0-10): 低位有更多上涨空间
@@ -229,7 +248,7 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
             int wickCount = countWicks(recentKlines, wickBodyRatio);
             int wScore = wickCount >= 3 ? 5 : wickCount >= 1 ? 3 : 0;
 
-            int totalScore = sScore + vScore + bScore + oScore + pScore + wScore;
+            int totalScore = Math.min(100, sScore + vScore + bScore + oScore + pScore + wScore);
             if (totalScore < minScore) continue;
 
             // Collect detail data
@@ -250,6 +269,7 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
                     .currentPrice(endPrice)
                     .changePercent(priceChange)
                     .score(totalScore)
+                    .side("long")
                     .detail(String.format(
                             "预警%d S%d V%d B%d O%d P%d W%d | %s 吃货%.2f 放量%.1fx 起爆[实体%.0f%% 收盘%.0f%%] OI%+.1f%%连增%d天 分位%.0f%% 涨跌%+.1f%% 针%d 回撤%.1f%%",
                             totalScore, sScore, vScore, bScore, oScore, pScore, wScore,
@@ -267,13 +287,13 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
     private List<OpenInterestData> alignFreshOi(List<OpenInterestData> oiHistory, long latestCloseTime) {
         if (oiHistory == null || oiHistory.size() < 2) return null;
         long oiTs = oiHistory.get(oiHistory.size() - 1).getTimestamp();
-        if (oiTs > 0 && latestCloseTime > 0 && Math.abs(oiTs - latestCloseTime) > DAY_MS * 3 / 2) {
+        if (oiTs > 0 && latestCloseTime > 0 && Math.abs(oiTs - latestCloseTime) > DAY_MS / 2) {
             return null;
         }
         return oiHistory;
     }
 
-    private int calcOiScore(List<OpenInterestData> oiHistory, int oiConsecutiveDays, double priceChange) {
+    private int calcOiScore(List<OpenInterestData> oiHistory, int oiConsecutiveDays) {
         if (oiHistory == null || oiHistory.size() < 2) return 0;
         double firstOi = oiHistory.get(0).getOpenInterestValue();
         double lastOi = oiHistory.get(oiHistory.size() - 1).getOpenInterestValue();
@@ -327,7 +347,7 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
         for (KlineData k : klines) {
             double lowerWick = Math.min(k.getOpenPrice(), k.getClosePrice()) - k.getLowPrice();
             double body = Math.abs(k.getClosePrice() - k.getOpenPrice());
-            if (body > 0 && lowerWick > body * wickBodyRatio) count++;
+            if ((body > 0 && lowerWick > body * wickBodyRatio) || (body == 0 && lowerWick > 0)) count++;
         }
         return count;
     }
@@ -340,29 +360,40 @@ public class AltcoinPumpAlertAnalyzer extends AbstractKlineAnalyzer {
         return leCount * 100.0 / historicalKlines.size();
     }
 
+    private record SilentBuyerResult(double ratio, boolean usedTakerFlow) {
+    }
+
     // ========================
     // Silent buyer ratio (优先采用 taker_buy_quote 真实主动买盘流向，兼容无该字段时的阴阳量回退)
     // ========================
-    private double calcSilentBuyerRatio(List<KlineData> klines) {
-        double buyVol = 0, sellVol = 0;
+    private SilentBuyerResult calcSilentBuyerRatio(List<KlineData> klines) {
+        double takerBuySum = 0, takerSellSum = 0;
+        double candleBuySum = 0, candleSellSum = 0;
+        int takerBars = 0;
         for (KlineData k : klines) {
             double qv = k.getQuoteVolume();
             if (qv <= 0) continue;
             double takerBuy = parseDoubleSafe(k.getTakerBuyQuoteAssetVolume());
             if (takerBuy > 0 && takerBuy <= qv) {
-                buyVol += takerBuy;
-                sellVol += Math.max(0, qv - takerBuy);
-            } else if (k.getClosePrice() > k.getOpenPrice()) {
-                buyVol += qv;
+                takerBuySum += takerBuy;
+                takerSellSum += Math.max(0, qv - takerBuy);
+                takerBars++;
+            }
+            if (k.getClosePrice() > k.getOpenPrice()) {
+                candleBuySum += qv;
             } else if (k.getClosePrice() < k.getOpenPrice()) {
-                sellVol += qv;
+                candleSellSum += qv;
             } else {
-                buyVol += qv * 0.5;
-                sellVol += qv * 0.5;
+                candleBuySum += qv * 0.5;
+                candleSellSum += qv * 0.5;
             }
         }
-        if (sellVol > 0) return buyVol / sellVol;
-        return buyVol > 0 ? 10.0 : 0;
+        if (takerBars > 0 && (takerBuySum > 0 || takerSellSum > 0)) {
+            double ratio = takerSellSum > 0 ? takerBuySum / takerSellSum : 10.0;
+            return new SilentBuyerResult(ratio, true);
+        }
+        double ratio = candleSellSum > 0 ? candleBuySum / candleSellSum : (candleBuySum > 0 ? 10.0 : 0);
+        return new SilentBuyerResult(ratio, false);
     }
 
     private static double parseDoubleSafe(String s) {

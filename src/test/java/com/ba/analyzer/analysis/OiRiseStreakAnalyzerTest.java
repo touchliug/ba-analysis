@@ -52,7 +52,7 @@ class OiRiseStreakAnalyzerTest {
         AnalysisReport report = analyzer.analyze(List.of("BTCUSDT"));
 
         assertEquals(1, report.getMatchedCount());
-        assertTrue(report.getCoins().get(0).getDetail().contains("OI连涨5"));
+        assertTrue(report.getCoins().get(0).getDetail().contains("OI连涨≥5"));
     }
 
     @Test

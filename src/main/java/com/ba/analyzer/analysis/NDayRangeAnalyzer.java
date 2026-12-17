@@ -102,7 +102,7 @@ public class NDayRangeAnalyzer extends AbstractKlineAnalyzer {
     @Override
     protected List<AnalysisReport.CoinAnalysis> doAnalyze(
             Map<String, List<KlineData>> klineMap, Map<String, Object> params) {
-        int days = (int) params.get("days");
+        int days = Math.max(1, (int) params.get("days"));
         double minPos = (double) params.get("minPositionPercent");
         double maxPos = (double) params.get("maxPositionPercent");
         boolean onlyTagged = (boolean) params.get("onlyTagged");
@@ -137,7 +137,7 @@ public class NDayRangeAnalyzer extends AbstractKlineAnalyzer {
                     .currentPrice(last)
                     .changePercent(position)
                     .detail(String.format("%s%d日最低%s(%s) 最高%s(%s) 现价%s 位置%.1f%% 距低点%+.1f%%",
-                            tags.isEmpty() ? "" : tags + " ", days,
+                            tags.isEmpty() ? "" : tags + " ", recent.size(),
                             plain(low), date(lowBar), plain(high), date(highBar), plain(last),
                             position, (last - low) / low * 100))
                     .build());
@@ -183,6 +183,7 @@ public class NDayRangeAnalyzer extends AbstractKlineAnalyzer {
     }
 
     static String formatPrice(double price) {
-        return String.format("%.8f", price);
+        if (!Double.isFinite(price)) return "0";
+        return BigDecimal.valueOf(price).stripTrailingZeros().toPlainString();
     }
 }

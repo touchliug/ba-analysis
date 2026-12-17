@@ -60,7 +60,7 @@ public class LongShortRatioAnalyzer implements Analyzer {
     public Map<String, Object> getParamSpec() {
         var c = appProperties.getAnalysis().getLongShortRatio();
         Map<String, Object> s = new LinkedHashMap<>();
-        s.put("period", Analyzer.param("string", "LSR统计周期", c.getPeriod()));
+        s.put("period", Analyzer.selectParam("LSR统计周期", c.getPeriod(), List.of("1h", "4h", "1d")));
         s.put("lookback", Analyzer.param("int", "与多少根之前比较", c.getLookback()));
         s.put("minScore", Analyzer.param("int", "最低评分(0-100)", c.getMinScore()));
         s.put("takerBullishMin", Analyzer.param("double", "taker买卖比买盘占优阈值", c.getTakerBullishMin()));
@@ -81,11 +81,12 @@ public class LongShortRatioAnalyzer implements Analyzer {
 
     private AnalysisReport doAnalyze(List<String> symbols, Map<String, Object> requestParams, String source) {
         var cfg = appProperties.getAnalysis().getLongShortRatio();
-        String period = (requestParams != null && requestParams.get("period") != null
+        String rawPeriod = (requestParams != null && requestParams.get("period") != null
                 && !requestParams.get("period").toString().isBlank())
                 ? requestParams.get("period").toString().trim()
                 : cfg.getPeriod();
-        int lookback = getIntParam(requestParams, "lookback", cfg.getLookback());
+        String period = normalizePeriod(rawPeriod);
+        int lookback = Math.max(1, getIntParam(requestParams, "lookback", cfg.getLookback()));
         int minScore = getIntParam(requestParams, "minScore", cfg.getMinScore());
         double takerBullishMin = getDoubleParam(requestParams, "takerBullishMin", cfg.getTakerBullishMin());
         int takerAvgBars = Math.max(1, getIntParam(requestParams, "takerAvgBars", cfg.getTakerAvgBars()));
@@ -142,10 +143,13 @@ public class LongShortRatioAnalyzer implements Analyzer {
 
             double gaChangePct = 0;
             List<LongShortRatioData> ga = global.get(symbol);
-            if (ga != null && ga.size() >= 2) {
-                double agoGA = ga.get(0).getRatioValue();
-                double latestGA = ga.get(ga.size() - 1).getRatioValue();
-                gaChangePct = agoGA > 0 ? (latestGA - agoGA) / agoGA * 100 : 0;
+            if (ga != null && ga.size() >= lookback + 1) {
+                long gaTs = ga.get(ga.size() - 1).getTimestamp();
+                if (gaTs <= 0 || now - gaTs <= maxStaleMs) {
+                    double agoGA = ga.get(0).getRatioValue();
+                    double latestGA = ga.get(ga.size() - 1).getRatioValue();
+                    gaChangePct = agoGA > 0 ? (latestGA - agoGA) / agoGA * 100 : 0;
+                }
             }
 
             double tpHit = clamp01(tpChangePct / 10.0);
@@ -211,6 +215,15 @@ public class LongShortRatioAnalyzer implements Analyzer {
                 .matchedCount(matched.size())
                 .usedParams(used)
                 .build();
+    }
+
+    private static String normalizePeriod(String raw) {
+        if (raw == null) return "1h";
+        String p = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        return switch (p) {
+            case "1h", "4h", "1d" -> p;
+            default -> "1h";
+        };
     }
 
     private static double clamp01(double v) {

@@ -33,11 +33,20 @@ public class ReportWriter {
     );
 
     private static final int MAX_REPORT_KEEP_DAYS = 30;
+    private static final long CLEAN_INTERVAL_MS = 86_400_000L;
 
     private final AppProperties appProperties;
+    private volatile long lastCleanedAt = 0L;
 
     public ReportWriter(AppProperties appProperties) {
         this.appProperties = appProperties;
+        cleanOldReportsIfDue();
+    }
+
+    private void cleanOldReportsIfDue() {
+        long now = System.currentTimeMillis();
+        if (now - lastCleanedAt < CLEAN_INTERVAL_MS) return;
+        lastCleanedAt = now;
         cleanOldReports();
     }
 
@@ -81,14 +90,17 @@ public class ReportWriter {
     }
 
     public void writeReport(AnalysisReport report) {
+        if (report == null) return;
+        cleanOldReportsIfDue();
         String dir = appProperties.getReport().getDir();
-        String dateStr = report.getAnalysisTime()
-                .format(DateTimeFormatter.ofPattern("yyyyMMdd"));
-        String timeStr = report.getAnalysisTime()
-                .format(DateTimeFormatter.ofPattern("HHmmss"));
+        java.time.LocalDateTime time = report.getAnalysisTime() != null
+                ? report.getAnalysisTime() : java.time.LocalDateTime.now();
+        String type = report.getAnalysisType() != null ? report.getAnalysisType() : "unknown";
+        String dateStr = time.format(DateTimeFormatter.ofPattern("yyyyMMdd"));
+        String timeStr = time.format(DateTimeFormatter.ofPattern("HHmmss"));
 
-        String fileSafeName = NAME_MAPPING.getOrDefault(report.getAnalysisType(),
-                report.getAnalysisType().replaceAll("[^a-zA-Z0-9_-]", "_"));
+        String fileSafeName = NAME_MAPPING.getOrDefault(type,
+                type.replaceAll("[^a-zA-Z0-9_-]", "_"));
 
         String fileName = String.format("%s_%s_%s.txt",
                 dateStr, timeStr, fileSafeName);
@@ -111,25 +123,30 @@ public class ReportWriter {
         StringBuilder sb = new StringBuilder();
         DateTimeFormatter dtf = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
+        java.time.LocalDateTime time = report.getAnalysisTime() != null
+                ? report.getAnalysisTime() : java.time.LocalDateTime.now();
         sb.append("=".repeat(60)).append("\n");
         sb.append("分析类型: ").append(report.getAnalysisType()).append("\n");
         sb.append("分析描述: ").append(report.getDescription()).append("\n");
-        sb.append("分析时间: ").append(report.getAnalysisTime().format(dtf)).append("\n");
+        sb.append("分析时间: ").append(time.format(dtf)).append("\n");
         sb.append("分析总数: ").append(report.getTotalAnalyzed()).append("\n");
         sb.append("匹配数量: ").append(report.getMatchedCount()).append("\n");
         sb.append("=".repeat(60)).append("\n\n");
 
-        if (report.getCoins().isEmpty()) {
+        if (report.getCoins() == null || report.getCoins().isEmpty()) {
             sb.append("无匹配结果\n");
         } else {
-            sb.append(String.format("%-20s %-15s %-15s %s%n",
+            sb.append(String.format("%-20s %-18s %-15s %s%n",
                     "交易对", "当前价格", "涨跌幅%", "详情"));
             sb.append("-".repeat(80)).append("\n");
 
             for (AnalysisReport.CoinAnalysis coin : report.getCoins()) {
-                sb.append(String.format("%-20s %-15.4f %-15.2f %s%n",
+                String priceStr = Double.isFinite(coin.getCurrentPrice())
+                        ? java.math.BigDecimal.valueOf(coin.getCurrentPrice()).stripTrailingZeros().toPlainString()
+                        : "0";
+                sb.append(String.format("%-20s %-18s %-15.2f %s%n",
                         coin.getSymbol(),
-                        coin.getCurrentPrice(),
+                        priceStr,
                         coin.getChangePercent(),
                         coin.getDetail()));
             }

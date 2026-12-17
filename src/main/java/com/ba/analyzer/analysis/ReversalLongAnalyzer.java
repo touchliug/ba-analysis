@@ -155,7 +155,7 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
         int qualityMinScore = (int) params.get("qualityMinScore");
         double minLiquidityUsdt = getDoubleParam(params, "minLiquidityUsdt", 0.0);
 
-        int minNeeded = declineMinDays + 2; // decline days + reversal + entry
+        int minNeeded = declineMinDays + 3; // ref + decline days + reversal + entry
         List<AnalysisReport.CoinAnalysis> matched = new ArrayList<>();
         long now = System.currentTimeMillis();
         long oneDayMs = 24L * 60 * 60 * 1000;
@@ -220,11 +220,13 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
                 if (refPrice <= 0) continue;
 
                 double declineEndPrice = complete.get(declineEndIdx).getClosePrice();
+                if (declineEndPrice <= 0) continue;
                 double declinePct = Math.abs((declineEndPrice - refPrice) / refPrice * 100);
                 if (declinePct < declineMinPct || declinePct > declineMaxPct) continue;
 
-                // Verify reversal day
+                // Verify reversal day (要求相对昨收反弹且当日收阳，过滤高开低走阴线)
                 KlineData reversalDay = complete.get(reversalIdx);
+                if (reversalDay.getClosePrice() <= reversalDay.getOpenPrice()) continue;
                 double reversalPct = (reversalDay.getClosePrice() - declineEndPrice) / declineEndPrice * 100;
                 if (reversalPct < reversalMinPct || reversalPct > reversalMaxPct) continue;
                 if (reversalDay.getClosePrice() <= complete.get(declineEndIdx).getClosePrice()) continue;
@@ -256,9 +258,10 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
                 // Signal found!
                 KlineData entryDay = complete.get(entryIdx);
                 double entryPrice = entryDay.getOpenPrice();
+                if (entryPrice <= 0) continue;
                 double targetPrice = entryPrice * (1 + takeProfitPct / 100);
                 double stopPrice = entryPrice * (1 - stopLossPct / 100);
-                double riskReward = takeProfitPct / stopLossPct;
+                double riskReward = stopLossPct > 0 ? takeProfitPct / stopLossPct : 0;
 
                 // Format entry date
                 java.time.LocalDateTime entryDate = java.time.LocalDateTime.ofEpochSecond(
@@ -270,6 +273,7 @@ public class ReversalLongAnalyzer extends AbstractKlineAnalyzer {
                         .currentPrice(entryPrice)
                         .changePercent(reversalPct)
                         .score(q.total)
+                        .side("long")
                         .detail(String.format(
                                 "[%s] 连跌%d天累跌%.1f%% 反转+%.1f%%(量比%.1fx) 质量分%d(跌势%d/跌幅%d/反转%d/下影%d/位置%d) "
                                         + "| 入场%.4f 止盈%.4f(+%.0f%%) 止损%.4f(-%.0f%%) 盈亏比%.1f",

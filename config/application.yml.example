@@ -47,8 +47,8 @@ spring:
           writetimeout: 15000
   datasource:
     # 部署机与 MySQL 同机时可改为 127.0.0.1。本服务只读, 不需要写权限的账号也可。
-    url: jdbc:mysql://43.155.216.33:3306/ba?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai
-    username: root
+    url: ${DB_URL:jdbc:mysql://43.155.216.33:3306/ba?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai}
+    username: ${DB_USERNAME:root}
     password: ${DB_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
@@ -204,6 +204,7 @@ binance:
     hourly-scan: "0 10 * * * ?"           # 小时连涨+OI净增: 整点后 10 分钟, 等 ba-sync 写入上一小时 OI
     four-hour-alert: "0 5 0/4 * * ?"      # 4h连涨告警: 每 4 小时整点后第 5 分钟
     setup-scan: "0 12 * * * ?"            # 启动扫描: 整点后 12 分钟, 紧接 hourly-scan(:10) 后立即捕捉启动
+    intraday-surge: "30 */3 * * * ?"      # 盘中抢跑监控: 每 3 分钟第 30 秒, 紧跟 ba-sync 刷新未收盘 1h K 线
 
   # 每小时扫描: 最近 N 根已收盘 1h 线连阳 + 同窗口 sum_open_interest 净增 (独立页面)
   hourly-scan:
@@ -276,6 +277,26 @@ binance:
       min-oi-change24h-percent: -5
       max-price-drop24h-percent: 8
       max-price-drop6h-percent: 3
+
+  # 盘中 3 分钟抢跑监控: 盯当前未收盘 1h K 线，3~5 分钟内捕捉平地首爆与潜伏池点火
+  intraday-surge:
+    enabled: true
+    min-elapsed-minutes: 3
+    min-quote-volume24h: 2000000
+    min-live-quote-volume: 500000
+    min-change-percent: 7.0
+    min-volume-rate-multiple: 12.0
+    min-absolute-volume-multiple: 1.5
+    latent-min-live-quote-volume: 300000
+    latent-min-change-percent: 4.0
+    latent-min-volume-rate-multiple: 8.0
+    latent-min-absolute-volume-multiple: 0.8
+    min-close-position: 0.65
+    min-taker-buy-ratio: 0.53
+
+  workflow:
+    # 共振工作流邮件总开关（每日早报 / S级共振 / 突发异动快报），留空则回退复用 four-hour-alert.mail.enabled
+    mail-enabled: false
 
   auth:
     username: ${ADMIN_USERNAME:admin}

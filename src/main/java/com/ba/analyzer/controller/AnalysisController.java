@@ -139,9 +139,12 @@ public class AnalysisController {
         try {
             List<String> symbols = symbolService.getSymbolNames();
             AnalysisReport report = analyzer.analyze(symbols, params);
-            analysisScheduler.getLatestReports().put(report.getAnalysisType(), report);
-            if (workflowConfluenceService != null) {
-                workflowConfluenceService.recordDailyReport(report);
+            // 仅在默认参数下更新线上缓存与 72h 潜伏观察池，避免临时调参试跑污染线上共振告警
+            if (params.isEmpty()) {
+                analysisScheduler.getLatestReports().put(report.getAnalysisType(), report);
+                if (workflowConfluenceService != null) {
+                    workflowConfluenceService.recordDailyReport(report);
+                }
             }
             return ResponseEntity.ok(report);
         } catch (Exception e) {

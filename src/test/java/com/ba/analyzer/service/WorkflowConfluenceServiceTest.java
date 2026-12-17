@@ -187,4 +187,26 @@ class WorkflowConfluenceServiceTest {
         verify(emailService, times(1)).sendHtmlEmail(
                 anyString(), anyString(), eq("突发异动快报"), eq(List.of("BOTTOMUSDT")), eq(1));
     }
+
+    @Test
+    void notifySetupConfluenceCapturesLatentPoolBottomSurgeWithout20dBreakout() {
+        AnalysisReport accum = AnalysisReport.builder()
+                .analysisType(WorkflowConfluenceService.SOURCE_ACCUMULATION)
+                .coins(List.of(AnalysisReport.CoinAnalysis.builder()
+                        .symbol("LATENTUSDT").currentPrice(1.0).score(85).detail("底部吸筹").build()))
+                .build();
+        service.recordDailyReport(accum);
+
+        SetupScanService.SetupMatch bottomSurge = new SetupScanService.SetupMatch(
+                "LATENTUSDT", 1.25, 0.25, 0, 22.0, 0, 1.25, 1.0, 1.50, 1.0,
+                0.0, 0, 0, 0.0, 5_000_000, clock.get(), 1,
+                "1h +25.0% · 量 22x · 平地首爆 · 买盘 65%");
+        Map<String, SetupScanService.ScanResult> emptySpike = Map.of(
+                SetupScanService.TYPE_VOLUME_SPIKE,
+                new SetupScanService.ScanResult(clock.get(), SetupScanService.TYPE_VOLUME_SPIKE, 500, 0, List.of()));
+
+        assertThat(service.notifySetupConfluenceIfAny(emptySpike, List.of(bottomSurge)).success()).isTrue();
+        verify(emailService, times(1)).sendHtmlEmail(
+                anyString(), anyString(), eq("S级共振告警"), eq(List.of("LATENTUSDT")), eq(1));
+    }
 }

@@ -180,9 +180,9 @@ public class WorkflowController {
             lastRunStatus = "执行中：运行启动扫描（4大捕捉器）…";
             Map<String, SetupScanService.ScanResult> setupRes = setupScanService.scanAll();
             if (notifyConfluence) {
-                workflowConfluenceService.notifySetupConfluenceIfAny(setupRes);
-                workflowConfluenceService.notifySuddenSurgeIfAny(
-                        setupRes, setupScanService.getLastSuddenSurgeCandidates());
+                var bottomSurges = setupScanService.getLastSuddenSurgeCandidates();
+                workflowConfluenceService.notifySetupConfluenceIfAny(setupRes, bottomSurges);
+                workflowConfluenceService.notifySuddenSurgeIfAny(setupRes, bottomSurges);
             }
 
             lastRunStatus = "执行中：刷新 4h 连涨共振…";

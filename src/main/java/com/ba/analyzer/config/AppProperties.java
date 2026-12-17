@@ -1,5 +1,6 @@
 package com.ba.analyzer.config;
 
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -12,13 +13,25 @@ import org.springframework.validation.annotation.Validated;
 @ConfigurationProperties(prefix = "binance")
 public class AppProperties {
 
+    @Valid
     private ConcurrencyConfig concurrency = new ConcurrencyConfig();
+    @Valid
     private AnalysisConfig analysis = new AnalysisConfig();
+    @Valid
     private ScheduleConfig schedule = new ScheduleConfig();
+    @Valid
     private ReportConfig report = new ReportConfig();
+    @Valid
     private HourlyScanConfig hourlyScan = new HourlyScanConfig();
+    @Valid
     private FourHourAlertConfig fourHourAlert = new FourHourAlertConfig();
+    @Valid
     private SetupScanConfig setupScan = new SetupScanConfig();
+    @Valid
+    private IntradaySurgeConfig intradaySurge = new IntradaySurgeConfig();
+    @Valid
+    private WorkflowConfig workflow = new WorkflowConfig();
+    @Valid
     private AuthConfig auth = new AuthConfig();
 
     /** 原币安客户端时代的并发配置, 拆分后只剩 historyBufferDays 被分析器使用。 */
@@ -255,6 +268,8 @@ public class AppProperties {
         private String fourHourAlert = "0 5 0/4 * * ?";
         /** 整点后 12 分钟: 等 ba-sync 在 :05 写完上一小时 1h K线/OI 后立即扫描, 与 hourly-scan(:10) 错开 2 分钟。 */
         private String setupScan = "0 12 * * * ?";
+        /** 每 3 分钟第 30 秒: 紧跟 ba-sync 的 short-term-sync(每 3 分钟) 扫描当前未收盘 1h K 线抢跑点火。 */
+        private String intradaySurge = "30 */3 * * * ?";
     }
 
     /** 每小时扫描: 最近 N 根已收盘 1h 线连阳 + 同窗口 sum_open_interest 净增。 */
@@ -417,6 +432,46 @@ public class AppProperties {
         private double minVolumeMultiple = 15.0;
         /** 24h 成交额下限 (USDT)。 */
         private double minQuoteVolume24h = 3_000_000;
+    }
+
+    /** 盘中 3 分钟抢跑监控（盯当前未收盘 1h K 线，提前 20~60 分钟捕捉平地放量与潜伏池点火）。 */
+    @Data
+    public static class IntradaySurgeConfig {
+        private boolean enabled = true;
+        /** 当前 1h 至少走完多少分钟才开始评估（防整点刚过 1~2 分钟成交额极小导致的假量速）。 */
+        @Min(1)
+        private int minElapsedMinutes = 3;
+        /** 24h 成交额下限 (USDT)。 */
+        private double minQuoteVolume24h = 2_000_000;
+        /** 普通陌生币: 当前 1h 已成交额下限 (USDT)。 */
+        private double minLiveQuoteVolume = 500_000;
+        /** 普通陌生币: 当前 1h 涨幅下限 (%)。 */
+        private double minChangePercent = 7.0;
+        /** 普通陌生币: 按已走时间折算的整小时量速倍数下限。 */
+        private double minVolumeRateMultiple = 12.0;
+        /** 普通陌生币: 当前 1h 绝对成交额 / 前 24 根均量下限（默认 1.5 = 已干完平时 1.5 小时的量）。 */
+        private double minAbsoluteVolumeMultiple = 1.5;
+        /** 潜伏池重点币: 当前 1h 已成交额下限 (USDT)。 */
+        private double latentMinLiveQuoteVolume = 300_000;
+        /** 潜伏池重点币: 当前 1h 涨幅下限 (%)。 */
+        private double latentMinChangePercent = 4.0;
+        /** 潜伏池重点币: 折算整小时量速倍数下限。 */
+        private double latentMinVolumeRateMultiple = 8.0;
+        /** 潜伏池重点币: 绝对成交额 / 前 24 根均量下限。 */
+        private double latentMinAbsoluteVolumeMultiple = 0.8;
+        /** 现价在当前 1h 振幅中的最低位置 (0-1, 过滤冲高回落假拉盘)。 */
+        private double minClosePosition = 0.65;
+        /** 当前 1h 主动买盘占比下限 (taker_buy_quote / quote_vol, 数据缺失时不拦截)。 */
+        private double minTakerBuyRatio = 0.53;
+    }
+
+    @Data
+    public static class WorkflowConfig {
+        /**
+         * 共振工作流邮件独立总开关（覆盖每日早报 / S级共振 / 突发异动快报）。
+         * 为 null 时回退复用 four-hour-alert.mail.enabled，保持向后兼容。
+         */
+        private Boolean mailEnabled;
     }
 
     @Data

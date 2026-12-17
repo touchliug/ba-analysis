@@ -174,6 +174,7 @@ public class StageService {
 
     private static double zRatio(List<Day> d, int i) {
         double cur = ratioAt(d, i);
+        if (Double.isNaN(cur)) return 0;
         int from = Math.max(8, i - Z_WINDOW);
         double sum = 0, sq = 0;
         int c = 0;
@@ -332,7 +333,8 @@ public class StageService {
     }
 
     private Map<String, List<Day>> loadFromDb() {
-        long since = System.currentTimeMillis() - (long) LOOKBACK * DAY;
+        long now = System.currentTimeMillis();
+        long since = now - (long) LOOKBACK * DAY;
 
         Set<String> allowed = new HashSet<>(jdbc.queryForList(
                 "SELECT symbol FROM symbols WHERE status='TRADING' AND quote_asset='USDT'", String.class));
@@ -340,14 +342,14 @@ public class StageService {
         Map<String, List<double[]>> k = new HashMap<>();
         jdbc.query("SELECT symbol, open_time, CAST(`close` AS DECIMAL(30,10)) c, CAST(high AS DECIMAL(30,10)) h, "
                  + "CAST(low AS DECIMAL(30,10)) l, CAST(quote_asset_volume AS DECIMAL(30,2)) v "
-                 + "FROM klines WHERE `interval`='1d' AND open_time >= ? ORDER BY symbol, open_time",
+                 + "FROM klines WHERE `interval`='1d' AND open_time >= ? AND close_time < ? ORDER BY symbol, open_time",
                 rs -> {
                     String sym = rs.getString("symbol");
                     if (!allowed.isEmpty() && !allowed.contains(sym)) return;
                     k.computeIfAbsent(sym, x -> new ArrayList<>())
                             .add(new double[]{rs.getLong("open_time"), rs.getDouble("c"), rs.getDouble("h"),
                                     rs.getDouble("l"), rs.getDouble("v")});
-                }, since);
+                }, since, now);
 
         Map<String, Map<Long, Double>> oi = new HashMap<>();
         jdbc.query("SELECT symbol, `timestamp` t, CAST(sum_open_interest AS DECIMAL(30,2)) v "

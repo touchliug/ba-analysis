@@ -175,6 +175,7 @@ public class ScreenerService {
     /** 量比相对自身 90 天的 z-score。 */
     private static double volRatioZ(List<StageService.Day> d, int i) {
         double cur = ratioAt(d, i);
+        if (Double.isNaN(cur)) return 0;
         int from = Math.max(8, i - 90);
         double sum = 0, sq = 0;
         int c = 0;

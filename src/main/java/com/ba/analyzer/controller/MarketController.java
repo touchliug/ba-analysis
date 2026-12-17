@@ -47,6 +47,10 @@ public class MarketController {
         return Math.min(Math.max(limit, 1), MAX_LIMIT);
     }
 
+    private static String normalizeSymbol(String symbol) {
+        return symbol == null ? "" : symbol.trim().toUpperCase(java.util.Locale.ROOT);
+    }
+
     // ---- 多空比 ----
 
     /** 未知 symbol 返回 200 + 四个空列表 (集合端点语义, 非 404)。 */
@@ -55,10 +59,11 @@ public class MarketController {
             @PathVariable String symbol,
             @RequestParam(defaultValue = "1h") String period,
             @RequestParam(defaultValue = "48") int limit) {
+        String sym = normalizeSymbol(symbol);
         int lim = clampLimit(limit);
         Map<String, List<LongShortRatioData>> out = new LinkedHashMap<>();
         for (String type : RATIO_TYPE_ORDER) {
-            out.put(type, store.getLongShortRatio(symbol, type, period, lim));
+            out.put(type, store.getLongShortRatio(sym, type, period, lim));
         }
         return ResponseEntity.ok(out);
     }
@@ -84,7 +89,7 @@ public class MarketController {
 
     @GetMapping("/ticker/{symbol}")
     public ResponseEntity<Ticker24hData> ticker(@PathVariable String symbol) {
-        Ticker24hData t = store.getTicker24h(symbol);
+        Ticker24hData t = store.getTicker24h(normalizeSymbol(symbol));
         return t == null ? ResponseEntity.notFound().build() : ResponseEntity.ok(t);
     }
 
@@ -120,7 +125,7 @@ public class MarketController {
 
     @GetMapping("/premium/{symbol}")
     public ResponseEntity<PremiumIndexData> premium(@PathVariable String symbol) {
-        PremiumIndexData p = store.getPremiumIndex(symbol);
+        PremiumIndexData p = store.getPremiumIndex(normalizeSymbol(symbol));
         return p == null ? ResponseEntity.notFound().build() : ResponseEntity.ok(p);
     }
 
@@ -162,7 +167,7 @@ public class MarketController {
     /** 单币阶段详情：指标 + 证据 + 证伪条件 + 近 90 天收盘价。 */
     @GetMapping("/stage/{symbol}")
     public ResponseEntity<StageService.Detail> stageOne(@PathVariable String symbol) {
-        StageService.Detail d = stageService.detail(symbol);
+        StageService.Detail d = stageService.detail(normalizeSymbol(symbol));
         return d == null ? ResponseEntity.notFound().build() : ResponseEntity.ok(d);
     }
 
@@ -211,17 +216,18 @@ public class MarketController {
             @PathVariable String symbol,
             @RequestParam(defaultValue = "1h") String period,
             @RequestParam(defaultValue = "72") int limit) {
+        String sym = normalizeSymbol(symbol);
         int lim = clampLimit(limit);
         long barMs = barMillis(period);
 
-        List<KlineData> klines = store.getKlines(symbol, period, lim);
+        List<KlineData> klines = store.getKlines(sym, period, lim);
         // OI / LSR 的时间戳与 K 线 open_time 理论上对齐, 但按周期取整对齐更稳(避免秒级误差导致整行落空)
         Map<Long, OpenInterestData> oiByBucket = new HashMap<>();
-        for (OpenInterestData o : store.getOpenInterestHistory(symbol, period, lim)) {
+        for (OpenInterestData o : store.getOpenInterestHistory(sym, period, lim)) {
             oiByBucket.put(Math.floorDiv(o.getTimestamp(), barMs), o);
         }
         Map<Long, Double> topPosByBucket = new HashMap<>();
-        for (LongShortRatioData r : store.getLongShortRatio(symbol, "TOP_POSITION", period, lim)) {
+        for (LongShortRatioData r : store.getLongShortRatio(sym, "TOP_POSITION", period, lim)) {
             topPosByBucket.put(Math.floorDiv(r.getTimestamp(), barMs), r.getRatioValue());
         }
 

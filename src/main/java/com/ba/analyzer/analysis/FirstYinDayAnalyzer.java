@@ -246,10 +246,14 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
             double stopPct = (stopPrice - entryPrice) / entryPrice * 100;
             if (stopPct <= 0) continue;
             if (maxStopLossPct > 0 && stopPct > maxStopLossPct) continue;
-            // 动态止盈: 若开启回吐比例，按前波涨幅回吐比例与固定止盈取较大值(上限 45% 防止不切实际目标)
+            // 动态止盈: 按前波绝对涨幅回吐比例折算相对入场价的下跌空间，再与固定止盈取较大值(上限 45%)
             double effectiveTpPct = takeProfitPct;
             if (retraceTakeProfitRatio > 0) {
-                double dynamicTp = Math.min(45.0, totalRise * retraceTakeProfitRatio);
+                double waveGain = lastRise.getClosePrice() - refPrice;
+                double retraceTarget = lastRise.getClosePrice() - waveGain * retraceTakeProfitRatio;
+                double dynamicTp = entryPrice > 0 && retraceTarget < entryPrice
+                        ? Math.min(45.0, (entryPrice - retraceTarget) / entryPrice * 100.0)
+                        : 0.0;
                 effectiveTpPct = Math.max(takeProfitPct, dynamicTp);
             }
             double targetPrice = entryPrice * (1 - effectiveTpPct / 100);
@@ -296,7 +300,7 @@ public class FirstYinDayAnalyzer extends AbstractKlineAnalyzer {
         OpenInterestData latest = ois.get(ois.size() - 1);
         OpenInterestData prev = ois.get(ois.size() - 2);
         if (latest.getTimestamp() > 0 && yinCloseTime > 0
-                && Math.abs(latest.getTimestamp() - yinCloseTime) > DAY_MS * 3 / 2) {
+                && Math.abs(latest.getTimestamp() - yinCloseTime) > DAY_MS / 2) {
             return null;
         }
         double prevVal = prev.getOpenInterestValue();

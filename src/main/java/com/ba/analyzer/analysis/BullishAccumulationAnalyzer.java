@@ -193,7 +193,7 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
             if (ois != null && ois.size() >= OI_POINTS) {
                 long oiTs = ois.get(ois.size() - 1).getTimestamp();
                 boolean oiFresh = oiTs <= 0 || latest.getCloseTime() <= 0
-                        || Math.abs(oiTs - latest.getCloseTime()) <= DAY_MS * 3 / 2;
+                        || Math.abs(oiTs - latest.getCloseTime()) <= DAY_MS / 2;
                 if (oiFresh) {
                     int startIdx = ois.size() - OI_POINTS;
                     double firstOi = ois.get(startIdx).getOpenInterestValue();
@@ -219,29 +219,35 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
             double legOrigin = 0;
             int legStartIdx = 0;
             double legAvg5Vol = 0;
+            for (int i = 4; i <= e; i++) {
+                double sum5Vol = 0;
+                for (int j = i - 4; j <= i; j++) sum5Vol += window.get(j).getQuoteVolume();
+                double avg5Vol = sum5Vol / 5.0;
+
+                // 5 根日K完整涨幅: 有前一根收盘价则用 close[i-5]，否则用第 0 根开盘价
+                double basePrice = i >= 5
+                        ? window.get(i - 5).getClosePrice()
+                        : window.get(0).getOpenPrice();
+                double r5 = basePrice > 0 ? (window.get(i).getClosePrice() / basePrice - 1) * 100 : 0;
+                if (r5 > legRet) {
+                    legRet = r5;
+                    legAvg5Vol = avg5Vol;
+                    legVolMult = avgVol60 > 0 ? avg5Vol / avgVol60 : 0;
+                    double baseOpen = window.get(i - 4).getOpenPrice();
+                    double baseClose = window.get(i - 4).getClosePrice();
+                    legOrigin = baseOpen > 0 ? Math.min(baseClose, baseOpen) : baseClose;
+                    legStartIdx = i - 4;
+                }
+            }
+
+            // 波段高点从主升起点 legStartIdx 之后寻找，避免 50 天前阴跌起点的高价把后期真实主升浪误杀
             double swingHigh = 0;
-            int swingHighIdx = 0;
-            for (int i = 0; i <= e; i++) {
+            int swingHighIdx = legStartIdx;
+            for (int i = legStartIdx; i <= e; i++) {
                 double hi = window.get(i).getHighPrice();
                 if (hi > swingHigh) {
                     swingHigh = hi;
                     swingHighIdx = i;
-                }
-                if (i >= 4) {
-                    double sum5Vol = 0;
-                    for (int j = i - 4; j <= i; j++) sum5Vol += window.get(j).getQuoteVolume();
-                    double avg5Vol = sum5Vol / 5.0;
-
-                    double baseClose = window.get(i - 4).getClosePrice();
-                    double r5 = baseClose > 0 ? (window.get(i).getClosePrice() / baseClose - 1) * 100 : 0;
-                    if (r5 > legRet) {
-                        legRet = r5;
-                        legAvg5Vol = avg5Vol;
-                        legVolMult = avgVol60 > 0 ? avg5Vol / avgVol60 : 0;
-                        double baseOpen = window.get(i - 4).getOpenPrice();
-                        legOrigin = baseOpen > 0 ? Math.min(baseClose, baseOpen) : baseClose;
-                        legStartIdx = i - 4;
-                    }
                 }
             }
 
@@ -339,10 +345,13 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
             double bestFpVolMult = 0;
             double dry3Ratio = 1.0;
             if (currentPrice <= pLowThreshold && Math.abs(chg10d) <= 15.0 && range10Pct <= 20.0) {
-                boolean takerNotBearish = !Double.isFinite(takerBuyRatio5) || takerBuyRatio5 >= 0.50 || negFunding;
+                boolean deepNegFunding = fundingRate != null && fundingRate <= -0.0003;
+                boolean takerNotBearish = !Double.isFinite(takerBuyRatio5)
+                        || takerBuyRatio5 >= 0.50
+                        || (deepNegFunding && takerBuyRatio5 >= 0.47);
                 boolean hasOi = oiRisePct >= minOiRisePercent && oiUpDays >= 3 && takerNotBearish;
                 boolean hasFootprint = false;
-                for (int i = Math.max(0, e - 14); i <= e - 2; i++) {
+                for (int i = Math.max(0, e - 14); i <= e - 3; i++) {
                     KlineData bar = window.get(i);
                     double vr = avgVol20 > 0 ? bar.getQuoteVolume() / avgVol20 : 0;
                     double barChg = bar.getOpenPrice() > 0
@@ -397,6 +406,8 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
                 double triggerVolUsdt = avgVol20 * 2.0;
                 String evidence = t2Tag.equals("[首波试盘潜伏]")
                         ? String.format("试盘%.1fx后近3日缩量%.2fx", bestFpVolMult, dry3Ratio)
+                        : t2Tag.equals("[首波OI+试盘]")
+                        ? String.format("5日OI%+.1f%%(%d天增)+试盘%.1fx缩量%.2fx", oiRisePct, oiUpDays, bestFpVolMult, dry3Ratio)
                         : String.format("5日OI%+.1f%%(%d天增)", oiRisePct, oiUpDays);
                 detail = String.format(
                         "蓄力%d %s | %d日%.0f%%分位 10日横盘%+.1f%% %s 今日%+.1f%%%s | 盯盘点火: 放量站上%.4f 且 日额>%s",
@@ -409,6 +420,7 @@ public class BullishAccumulationAnalyzer extends AbstractKlineAnalyzer {
                     .currentPrice(currentPrice)
                     .changePercent(chg3d)
                     .score(totalScore)
+                    .side("long")
                     .detail(detail)
                     .build());
         }

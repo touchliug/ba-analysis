@@ -78,8 +78,8 @@ public class EmailLogService {
     /** 按场景与北京时间生成唯一可追溯标号，例如 SC-20261211-104500-01。 */
     public String nextBatchNo(String scene) {
         String prefix = switch (scene == null ? "" : scene) {
-            case "S级共振告警", "S-tier confluence" -> "SC";
-            case "突发异动快报", "sudden surge" -> "SG";
+            case "S级共振告警", "S级盘中抢跑", "S-tier confluence" -> "SC";
+            case "突发异动快报", "盘中平地首爆", "sudden surge" -> "SG";
             case "4h连涨告警", "4h rise alert" -> "4H";
             case "每日早报", "daily morning digest" -> "DY";
             default -> "EM";

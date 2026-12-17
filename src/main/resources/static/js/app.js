@@ -689,9 +689,11 @@ function bindDetailEvents(name, paramSpec) {
                     const val = input.value.trim();
                     if (val === '') return;
                     if (type === 'integer' || type === 'int') {
-                        params[key] = parseInt(val, 10);
+                        const n = parseInt(val, 10);
+                        if (!Number.isNaN(n)) params[key] = n;
                     } else if (type === 'number' || type === 'double' || type === 'float') {
-                        params[key] = parseFloat(val);
+                        const n = parseFloat(val);
+                        if (!Number.isNaN(n)) params[key] = n;
                     } else if (type === 'boolean') {
                         params[key] = val === 'true';
                     } else {
@@ -980,19 +982,20 @@ async function loadAlerts() {
 
     try {
         const rows = await marketApi.alerts(state.alertHours);
+        if (state.currentView !== 'market-alert') return;
         const now = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         if (!rows || rows.length === 0) {
             box.innerHTML = `<div class="result-summary">所选时间范围内没有触发任何信号 · 更新于 ${now}</div>
                 <div class="empty-state">市场平静</div>`;
         } else {
             const trs = rows.map(r => {
-                const t = ALERT_TYPES[r.type] || { label: r.type, cls: 'vol' };
+                const t = ALERT_TYPES[r.type] || { label: String(r.type || ''), cls: 'vol' };
                 const d = new Date(r.time);
                 const tm = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:00`;
                 return `<tr class="alert-row" data-symbol="${escHtml(r.symbol)}" style="cursor:pointer">
                     <td>${tm}</td>
                     <td><strong>${escHtml(r.symbol)}</strong></td>
-                    <td><span class="alert-tag ${t.cls}">${t.label}</span></td>
+                    <td><span class="alert-tag ${escHtml(t.cls)}">${escHtml(t.label)}</span></td>
                     <td>${fmtNum(r.price)}</td>
                     <td>${pctSpan(r.chg1h * 100, 2)}</td>
                     <td>${r.volRatio.toFixed(1)}x</td>
@@ -1015,9 +1018,12 @@ async function loadAlerts() {
             }));
         }
     } catch (e) {
+        if (state.currentView !== 'market-alert') return;
         box.innerHTML = `<div class="error-msg">加载失败: ${escHtml(String(e))}</div>`;
     }
-    state.alertTimer = setTimeout(loadAlerts, 60000);
+    if (state.currentView === 'market-alert') {
+        state.alertTimer = setTimeout(loadAlerts, 60000);
+    }
 }
 
 /* ===== Market: 4h K线连涨告警 ===== */
@@ -1029,7 +1035,7 @@ function renderFourHourRise() {
         <div class="page-title">4h 连涨告警</div>
         <div class="detail-section">
             <div class="flow-hint">
-                口径：全市场合约最近 N 根<strong>已收盘</strong> 4h K 线全部 <code>close &gt; open</code>（不设涨幅过滤门槛）。
+                口径：全市场合约最近 N 根<strong>已收盘</strong> 4h K 线全部 <code>close &gt; open</code>（按配置过滤 24h 成交额、累计涨幅、末根放量与相对 BTC 超额强度）。
                 后台定时任务每 4 小时（北京时间 <code>00:05 / 04:05 / 08:05 / 12:05 / 16:05 / 20:05</code>）自动扫描并在命中时发送汇总邮件；同一 4h 收盘窗口不重复发信。
             </div>
             <div id="fhr-mail-banner" class="mail-status-banner">邮件状态：加载中…</div>
@@ -1237,7 +1243,7 @@ const workflowApi = {
         const res = await fetch('/api/workflow/send-digest', { method: 'POST' });
         const body = await res.json().catch(() => ({}));
         if (res.status === 401) {
-            return { ok: false, error: formatHttpError(res) };
+            return { ok: false, success: false, message: formatHttpError(res) };
         }
         return { ok: res.ok, ...body };
     },
@@ -1381,16 +1387,21 @@ function renderWorkflow() {
             if (st) st.textContent = '触发失败: ' + e.message;
         }
     });
-    document.getElementById('wf-refresh').addEventListener('click', () => loadWorkflow(false));
+    document.getElementById('wf-refresh').addEventListener('click', () => {
+        const st = document.getElementById('wf-status');
+        if (st) st.textContent = '刷新中…';
+        loadWorkflow(false);
+    });
     document.getElementById('wf-digest').addEventListener('click', async () => {
         const st = document.getElementById('wf-status');
         if (st) st.textContent = '正在发送早报邮件…';
         try {
             const res = await workflowApi.sendDigest();
-            if (st) st.textContent = (res.success ? '✅ ' : '⚠️ ') + (res.message || '');
+            const msg = res.message || res.error || (res.success ? '早报已发送' : '发送失败');
+            if (st) st.textContent = (res.success ? '✅ ' : '⚠️ ') + msg;
             loadWorkflow(false);
         } catch (e) {
-            if (st) st.textContent = '发送失败: ' + e.message;
+            if (st) st.textContent = '⚠️ 发送失败: ' + e.message;
         }
     });
     loadWorkflow(false);
@@ -1690,7 +1701,7 @@ function renderSetup() {
                 四个捕捉器，共用一次全市场加载（1h + 1d K 线、1h OI、多空比、费率）。
                 <strong>放量突破</strong>抓点火那一根；<strong>高位旗形</strong>抓空中加油；
                 <strong>突破回踩</strong>抓回踩确认；<strong>散户空头拥挤</strong>是点火前的观察名单。
-                全部只用<strong>已收盘</strong> 1h K 线，并过滤 24h 成交额 &lt; 200 万的币。每小时 :40 自动扫描。
+                全部只用<strong>已收盘</strong> 1h K 线，并过滤 24h 成交额 &lt; 200 万的币。每小时 :12 自动扫描。
             </div>
             <div id="setup-tabs" class="screen-tabs" style="margin-top:10px"><div class="loading">加载捕捉器…</div></div>
             <div class="market-toolbar" style="margin-top:8px">
@@ -1742,7 +1753,7 @@ async function loadSetup(refresh) {
     const type = state.setupType;
     const seq = (state.setupSeq || 0) + 1;
     state.setupSeq = seq;
-    if (!refresh) setSetupBusy(true);
+    if (refresh) setSetupBusy(true);
 
     try {
         const tabs = document.getElementById('setup-tabs');

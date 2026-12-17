@@ -204,13 +204,17 @@ class FirstYinDayAnalyzerTest {
         // 2) 止损约 7.67%, 固定止盈 10% (RR=1.30): 若 minRiskReward=1.5 应过滤
         assertEquals(0, analyzer.analyze(List.of("ALTUSDT"), Map.of("minRiskReward", 1.5)).getMatchedCount());
 
-        // 3) 若连涨 80% + 开启 retraceTakeProfitRatio=0.382 -> 动态止盈 30.56% (> 固定 10%), 盈亏比大幅提高可通过
+        // 3) 若连涨 80% (100->180) + 首阴收 170, 次日 169 入场, 开启 retraceTakeProfitRatio=0.382:
+        // 真正 38.2% 回吐目标 = 180 - 80*0.382 = 149.44, 相对入场 169 跌幅 11.57% (约 -12%, 止损 +8.17%, 盈亏比 1.42)
         double[][] bigRun = {{102, 100}, {100, 125}, {125, 155}, {155, 180}, {180, 170}};
         when(dataFetchService.fetchDailyKlines(anyList(), anyInt()))
                 .thenReturn(Map.of("BIGUSDT", series(bigRun, 169.0)));
+        // 不再虚高到 31%: minRiskReward=2.0 应拦截, minRiskReward=1.4 应通过
+        assertEquals(0, analyzer.analyze(List.of("BIGUSDT"),
+                Map.of("minRiskReward", 2.0, "retraceTakeProfitRatio", 0.382)).getMatchedCount());
         AnalysisReport dyn = analyzer.analyze(List.of("BIGUSDT"),
-                Map.of("minRiskReward", 2.0, "retraceTakeProfitRatio", 0.382));
+                Map.of("minRiskReward", 1.4, "retraceTakeProfitRatio", 0.382));
         assertEquals(1, dyn.getMatchedCount());
-        assertTrue(dyn.getCoins().get(0).getDetail().contains("(-31%)"), dyn.getCoins().get(0).getDetail());
+        assertTrue(dyn.getCoins().get(0).getDetail().contains("(-12%)"), dyn.getCoins().get(0).getDetail());
     }
 }

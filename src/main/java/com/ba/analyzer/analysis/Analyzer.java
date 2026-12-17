@@ -64,9 +64,10 @@ public interface Analyzer {
     default int getIntParam(Map<String, Object> params, String key, int defaultValue) {
         if (params == null || !params.containsKey(key)) return defaultValue;
         Object val = params.get(key);
+        if (val == null) return defaultValue;
         if (val instanceof Number) return ((Number) val).intValue();
         try {
-            return Integer.parseInt(val.toString());
+            return Integer.parseInt(val.toString().trim());
         } catch (NumberFormatException e) {
             return defaultValue;
         }
@@ -75,9 +76,11 @@ public interface Analyzer {
     default double getDoubleParam(Map<String, Object> params, String key, double defaultValue) {
         if (params == null || !params.containsKey(key)) return defaultValue;
         Object val = params.get(key);
+        if (val == null) return defaultValue;
         if (val instanceof Number) return ((Number) val).doubleValue();
         try {
-            return Double.parseDouble(val.toString());
+            double parsed = Double.parseDouble(val.toString().trim());
+            return Double.isFinite(parsed) ? parsed : defaultValue;
         } catch (NumberFormatException e) {
             return defaultValue;
         }

@@ -63,7 +63,18 @@ public class AdminAuthFilter extends OncePerRequestFilter {
         if (uri.startsWith("/api/workflow/email-logs")) {
             return true;
         }
-        return "true".equalsIgnoreCase(request.getParameter("refresh"));
+        String refresh = request.getParameter("refresh");
+        return isTruthyBooleanParam(refresh);
+    }
+
+    /** 与 Spring StringToBooleanConverter 保持一致，防止 ?refresh=1 / yes / on 绕过鉴权。 */
+    private static boolean isTruthyBooleanParam(String value) {
+        if (value == null) return false;
+        String v = value.trim();
+        return "true".equalsIgnoreCase(v)
+                || "1".equals(v)
+                || "yes".equalsIgnoreCase(v)
+                || "on".equalsIgnoreCase(v);
     }
 
     private static boolean isAuthorized(HttpServletRequest request, String expectedUser, String expectedPassword) {

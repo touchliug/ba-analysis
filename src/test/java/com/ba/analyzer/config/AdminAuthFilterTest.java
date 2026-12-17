@@ -33,11 +33,14 @@ class AdminAuthFilterTest {
         props.getAuth().setPassword("s3cr3t");
         AdminAuthFilter filter = new AdminAuthFilter(props);
 
-        // 1) 未带凭证访问 POST / 邮件历史 / refresh=true -> 401
+        // 1) 未带凭证访问 POST / 邮件历史 / refresh=true|1|yes|on -> 401
         for (MockHttpServletRequest req : new MockHttpServletRequest[]{
                 new MockHttpServletRequest("POST", "/api/workflow/run"),
                 new MockHttpServletRequest("GET", "/api/workflow/email-logs"),
-                refreshReq("/api/market/setup-scan")
+                refreshReq("/api/market/setup-scan", "true"),
+                refreshReq("/api/market/setup-scan", "1"),
+                refreshReq("/api/market/setup-scan", "yes"),
+                refreshReq("/api/market/setup-scan", "on")
         }) {
             MockHttpServletResponse res = new MockHttpServletResponse();
             filter.doFilter(req, res, new MockFilterChain());
@@ -77,9 +80,9 @@ class AdminAuthFilterTest {
         assertThat(bearerChain.getRequest()).isNotNull();
     }
 
-    private static MockHttpServletRequest refreshReq(String uri) {
+    private static MockHttpServletRequest refreshReq(String uri, String value) {
         MockHttpServletRequest r = new MockHttpServletRequest("GET", uri);
-        r.setParameter("refresh", "true");
+        r.setParameter("refresh", value);
         return r;
     }
 }

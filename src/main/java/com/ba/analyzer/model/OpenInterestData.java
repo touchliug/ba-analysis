@@ -20,19 +20,22 @@ public class OpenInterestData {
     private long timestamp;
 
     public double getOpenInterestValue() {
-        if (openInterest != null && !openInterest.isEmpty()) {
-            return Double.parseDouble(openInterest);
-        }
-        if (sumOpenInterest != null && !sumOpenInterest.isEmpty()) {
-            return Double.parseDouble(sumOpenInterest);
-        }
-        return 0;
+        double v = parseSafe(openInterest);
+        if (v > 0) return v;
+        return parseSafe(sumOpenInterest);
     }
 
     public double getOpenInterestNotionalValue() {
-        if (sumOpenInterestValue != null && !sumOpenInterestValue.isEmpty()) {
-            return Double.parseDouble(sumOpenInterestValue);
+        return parseSafe(sumOpenInterestValue);
+    }
+
+    private static double parseSafe(String raw) {
+        if (raw == null || raw.isBlank()) return 0;
+        try {
+            double v = Double.parseDouble(raw.trim());
+            return Double.isFinite(v) ? v : 0;
+        } catch (NumberFormatException e) {
+            return 0;
         }
-        return 0;
     }
 }

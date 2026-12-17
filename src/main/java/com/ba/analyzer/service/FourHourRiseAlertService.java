@@ -452,10 +452,10 @@ public class FourHourRiseAlertService {
                             syms, result.matchedCount());
             if (outcome.success()) {
                 long sentAt = clock.getAsLong();
-                long newWindowEnd = Math.max(curState.lastEmailedWindowEnd(), result.windowEnd());
                 String msg = String.format("手动已发送 (%s, %d个合约)",
                         formatTime(sentAt), result.matchedCount());
-                mailState = new MailState(newWindowEnd, sentAt, msg);
+                // 手动测试/重发不推进 lastEmailedWindowEnd，避免压制当前 4h 窗口的定时告警
+                mailState = new MailState(curState.lastEmailedWindowEnd(), sentAt, msg);
             } else {
                 mailState = new MailState(curState.lastEmailedWindowEnd(), curState.lastMailSentAt(), outcome.message());
             }
@@ -612,6 +612,7 @@ public class FourHourRiseAlertService {
     }
 
     private static String plainPrice(double price) {
+        if (!Double.isFinite(price)) return "0";
         return BigDecimal.valueOf(price).stripTrailingZeros().toPlainString();
     }
 

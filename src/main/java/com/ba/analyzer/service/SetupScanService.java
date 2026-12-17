@@ -79,9 +79,9 @@ public class SetupScanService {
             new Def(TYPE_VOLUME_SPIKE, "放量突破",
                     "单根已收盘 1h 涨幅 ≥5% 且成交额 ≥ 前 24 根均量 10 倍，收盘站上 20 日高"),
             new Def(TYPE_FLAG_BREAKOUT, "高位旗形",
-                    "30 日涨幅 ≥100% 后横盘 10 根 1h（振幅 ≤8%），放量突破旗形上沿"),
+                    "30 日涨幅 ≥50% 后横盘 10 根 1h（振幅 ≤8%），放量突破旗形上沿"),
             new Def(TYPE_PULLBACK_CONFIRM, "突破回踩",
-                    "48 根内出现过 ≥30% + 20 倍量的脉冲，回踩 38.2%~78.6% 且不破启动前收盘，放量收阳"),
+                    "48 根内出现过 ≥20% + 10 倍量的脉冲，回踩 38.2%~78.6% 且不破启动前收盘，放量收阳"),
             new Def(TYPE_RETAIL_SHORT, "散户空头拥挤",
                     "散户账户多空比 ≤0.55（≤35% 做多）+ 大户持仓比 ≥1.3 且抬升，等点火")
     );
@@ -513,6 +513,7 @@ public class SetupScanService {
         if (flagStart <= 0) return null;
 
         KlineData trig = h.get(last);
+        if (trig.getOpenPrice() <= 0) return null;
         double flagHigh = Double.NEGATIVE_INFINITY;
         double flagLow = Double.POSITIVE_INFINITY;
         for (int i = flagStart; i < last; i++) {
@@ -597,27 +598,23 @@ public class SetupScanService {
         int last = h.size() - 1;
         if (last < cfg.getSpikeLookbackBars() + 1) return null;
 
-        // 1) 在最近 lookback 根里找最近一次脉冲（支持 1~maxSpikeBars 根连续 1h 阳线合并脉冲）
+        // 1) 在最近 lookback 根里找最近一次脉冲（优先匹配完整连续阳线段，避免把多根主升脉冲截断为单根而污染前 24 根均量基准）
         int from = Math.max(25, last - cfg.getSpikeLookbackBars());
         int maxBars = Math.max(1, cfg.getMaxSpikeBars());
         int spikeStartIdx = -1;
         int spikeEndIdx = -1;
         double spikePeakVol = 0;
         for (int endIdx = last - 1; endIdx >= from; endIdx--) {
-            for (int len = 1; len <= maxBars; len++) {
+            int maxValidLen = 0;
+            while (maxValidLen < maxBars) {
+                int idx = endIdx - maxValidLen;
+                if (idx < 25) break;
+                KlineData b = h.get(idx);
+                if (b.getOpenPrice() <= 0 || b.getClosePrice() <= b.getOpenPrice()) break;
+                maxValidLen++;
+            }
+            for (int len = maxValidLen; len >= 1; len--) {
                 int startIdx = endIdx - len + 1;
-                if (startIdx < 25) break;
-                boolean validRun = true;
-                double maxVolInRun = 0;
-                for (int j = startIdx; j <= endIdx; j++) {
-                    KlineData b = h.get(j);
-                    if (b.getOpenPrice() <= 0 || b.getClosePrice() <= b.getOpenPrice()) {
-                        validRun = false;
-                        break;
-                    }
-                    maxVolInRun = Math.max(maxVolInRun, b.getQuoteVolume());
-                }
-                if (!validRun) break;
                 double baseOpen = h.get(startIdx).getOpenPrice();
                 double endClose = h.get(endIdx).getClosePrice();
                 if ((endClose / baseOpen - 1) * 100 < cfg.getMinSpikeChangePercent()) continue;
@@ -625,6 +622,10 @@ public class SetupScanService {
                 if (avg <= 0) continue;
                 double runAvgVol = avgQuoteVolume(h, startIdx, endIdx + 1);
                 if (runAvgVol / avg < cfg.getMinSpikeVolumeMultiple()) continue;
+                double maxVolInRun = 0;
+                for (int j = startIdx; j <= endIdx; j++) {
+                    maxVolInRun = Math.max(maxVolInRun, h.get(j).getQuoteVolume());
+                }
                 spikeStartIdx = startIdx;
                 spikeEndIdx = endIdx;
                 spikePeakVol = maxVolInRun;
@@ -672,7 +673,7 @@ public class SetupScanService {
 
         // 4) 确认根：收阳 + 站上上一根高点 + 实体收在上半区(防长上影) + 量能不低于回踩段均量
         KlineData trig = h.get(last);
-        if (trig.getClosePrice() <= trig.getOpenPrice()) return null;
+        if (trig.getOpenPrice() <= 0 || trig.getClosePrice() <= trig.getOpenPrice()) return null;
         if (trig.getClosePrice() <= h.get(last - 1).getHighPrice()) return null;
         double trigRange = trig.getHighPrice() - trig.getLowPrice();
         double trigClosePos = trigRange > 0 ? (trig.getClosePrice() - trig.getLowPrice()) / trigRange : 1.0;

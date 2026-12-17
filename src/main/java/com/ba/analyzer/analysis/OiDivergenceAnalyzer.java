@@ -110,7 +110,7 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
     @Override
     protected List<AnalysisReport.CoinAnalysis> doAnalyze(
             Map<String, List<KlineData>> klineMap, Map<String, Object> params) {
-        int days = (int) params.get("days");
+        int days = Math.max(1, (int) params.get("days"));
         double minOiRise = (double) params.get("minOiRisePercent");
         int minOiUpDays = (int) params.get("minOiUpDays");
         double minPriceChange = (double) params.get("minPriceChangePercent");
@@ -141,9 +141,9 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
             List<OpenInterestData> oi = oiMap.get(symbol);
             if (oi == null || oi.size() < days + 1) continue;
             oi = oi.subList(oi.size() - days - 1, oi.size());
-            // OI 与K线错位超过1.5天(某一侧同步滞后)则跳过
+            // OI 与K线错位超过12小时(某一侧同步滞后1天)则跳过
             long oiTs = oi.get(oi.size() - 1).getTimestamp();
-            if (oiTs > 0 && last.getCloseTime() > 0 && Math.abs(oiTs - last.getCloseTime()) > DAY_MS * 3 / 2) continue;
+            if (oiTs > 0 && last.getCloseTime() > 0 && Math.abs(oiTs - last.getCloseTime()) > DAY_MS / 2) continue;
 
             double oiFirst = oi.get(0).getOpenInterestValue();
             double oiLast = oi.get(oi.size() - 1).getOpenInterestValue();
@@ -167,8 +167,12 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
             double totalTakerBuy = 0;
             for (int i = klines.size() - days; i < klines.size(); i++) {
                 KlineData bar = klines.get(i);
-                totalQuote += bar.getQuoteVolume();
-                totalTakerBuy += parseDoubleSafe(bar.getTakerBuyQuoteAssetVolume());
+                double qv = bar.getQuoteVolume();
+                double tb = parseDoubleSafe(bar.getTakerBuyQuoteAssetVolume());
+                if (qv > 0 && tb > 0 && tb <= qv) {
+                    totalQuote += qv;
+                    totalTakerBuy += tb;
+                }
             }
             boolean hasTakerFlow = totalQuote > 0 && totalTakerBuy > 0 && totalTakerBuy <= totalQuote;
             double takerBuyRatio = hasTakerFlow ? totalTakerBuy / totalQuote : 0;
@@ -176,8 +180,13 @@ public class OiDivergenceAnalyzer extends AbstractKlineAnalyzer {
             String side;
             String sideLabel;
             if (priceChange >= 0) {
-                side = "long";
-                sideLabel = "偏多";
+                if (hasTakerFlow && takerBuyRatio < 0.46) {
+                    side = "watch";
+                    sideLabel = "分歧观察";
+                } else {
+                    side = "long";
+                    sideLabel = "偏多";
+                }
             } else if (hasTakerFlow && takerBuyRatio >= 0.52) {
                 // 价格微跌但主动买盘显著占优: 庄家压盘吃货/逆势吸筹
                 side = "long";

@@ -117,7 +117,7 @@ public class OiRiseStreakAnalyzer extends AbstractStreakAnalyzer {
                     .currentPrice(price)
                     .changePercent(oiChange)
                     .detail(String.format("%s OI连涨%s期 累计%+.2f%% 最新OI%s(名义%.0f USDT) | 截至%s",
-                            interval, streakLabel(run, oi.size()), oiChange,
+                            interval, streakLabel(run, oi.size() - 1), oiChange,
                             plain(lastOi), latest.getOpenInterestNotionalValue(),
                             dateOf(latest.getTimestamp(), interval)))
                     .build());

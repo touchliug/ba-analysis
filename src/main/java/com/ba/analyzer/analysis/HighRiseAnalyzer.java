@@ -72,7 +72,7 @@ public class HighRiseAnalyzer extends AbstractKlineAnalyzer {
     @Override
     protected List<AnalysisReport.CoinAnalysis> doAnalyze(
             Map<String, List<KlineData>> klineMap, Map<String, Object> params) {
-        int days = (int) params.get("days");
+        int days = Math.max(1, (int) params.get("days"));
         double threshold = (double) params.get("thresholdPercent");
         double volumeSurgeRatio = (double) params.get("volumeSurgeRatio");
         List<AnalysisReport.CoinAnalysis> matched = new ArrayList<>();
@@ -101,7 +101,7 @@ public class HighRiseAnalyzer extends AbstractKlineAnalyzer {
                     .currentPrice(endPrice)
                     .changePercent(changePercent)
                     .detail(String.format("%d天内从%.4f涨到%.4f，涨幅%.2f%%，成交量为历史%.1f倍",
-                            days, startPrice, endPrice, changePercent, vr))
+                            recentKlines.size(), startPrice, endPrice, changePercent, vr))
                     .build());
         }
         return matched;

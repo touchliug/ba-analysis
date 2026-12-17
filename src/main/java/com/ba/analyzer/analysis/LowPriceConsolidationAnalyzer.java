@@ -102,10 +102,10 @@ public class LowPriceConsolidationAnalyzer extends AbstractKlineAnalyzer {
     @Override
     protected List<AnalysisReport.CoinAnalysis> doAnalyze(
             Map<String, List<KlineData>> klineMap, Map<String, Object> params) {
-        int days = (int) params.get("days");
+        int days = Math.max(1, (int) params.get("days"));
         double maxPriceChange = (double) params.get("maxPriceChangePercent");
         double lowPercentile = (double) params.get("lowPricePercentile");
-        int lookback = (int) params.get("lowLookbackDays");
+        int lookback = Math.max(1, (int) params.get("lowLookbackDays"));
         double wickBodyRatio = (double) params.get("wickBodyRatio");
         double minWickRangeRatio = (double) params.get("minWickRangeRatio");
         double volumeSurgeRatio = (double) params.get("volumeSurgeRatio");
@@ -118,14 +118,19 @@ public class LowPriceConsolidationAnalyzer extends AbstractKlineAnalyzer {
 
             List<KlineData> recent = klines.subList(klines.size() - days, klines.size());
             List<KlineData> history = klines.subList(Math.max(0, klines.size() - days - lookback), klines.size() - days);
-            // 历史不足回看期一半: 低位判断不可靠, 跳过 (原实现直接判为低位)
-            if (history.size() < lookback / 2) continue;
+            // 历史不足回看期一半(至少1天): 低位判断不可靠, 跳过
+            if (history.isEmpty() || history.size() < Math.max(1, lookback / 2)) continue;
 
             double basePrice = history.get(history.size() - 1).getClosePrice();
             double lastPrice = recent.get(recent.size() - 1).getClosePrice();
             if (basePrice <= 0) continue;
             double priceChange = (lastPrice / basePrice - 1) * 100;
             if (Math.abs(priceChange) > maxPriceChange) continue;
+
+            // 过滤窗口内剧烈过山车（如先暴跌 40% 再反抽回原点）误判为横盘
+            double winHigh = recent.stream().mapToDouble(KlineData::getHighPrice).max().orElse(0);
+            double winLow = recent.stream().mapToDouble(KlineData::getLowPrice).filter(v -> v > 0).min().orElse(0);
+            if (winLow > 0 && (winHigh - winLow) / winLow * 100 > Math.max(maxPriceChange * 3.0, 30.0)) continue;
 
             double threshold = percentile(history, lowPercentile);
             if (lastPrice > threshold) continue;
@@ -134,6 +139,7 @@ public class LowPriceConsolidationAnalyzer extends AbstractKlineAnalyzer {
             int pinCount = 0;
             KlineData bestPin = null;
             double bestWickRatio = 0;
+            double bestPinVolRatio = 0;
             double maxPinVolRatio = 0;
             for (KlineData k : recent) {
                 double range = k.getHighPrice() - k.getLowPrice();
@@ -143,10 +149,12 @@ public class LowPriceConsolidationAnalyzer extends AbstractKlineAnalyzer {
                 double wickRatio = lowerWick / range;
                 if (lowerWick < body * wickBodyRatio || wickRatio < minWickRangeRatio) continue;
                 pinCount++;
-                if (windowAvgVol > 0) maxPinVolRatio = Math.max(maxPinVolRatio, k.getQuoteVolume() / windowAvgVol);
+                double pinVolRatio = windowAvgVol > 0 ? k.getQuoteVolume() / windowAvgVol : 0;
+                maxPinVolRatio = Math.max(maxPinVolRatio, pinVolRatio);
                 if (wickRatio > bestWickRatio) {
                     bestWickRatio = wickRatio;
                     bestPin = k;
+                    bestPinVolRatio = pinVolRatio;
                 }
             }
             if (bestPin == null) continue;
@@ -160,7 +168,7 @@ public class LowPriceConsolidationAnalyzer extends AbstractKlineAnalyzer {
                                     + "现价≤%d天%.0f%%分位(%.6f)",
                             days, priceChange, pinCount,
                             Instant.ofEpochMilli(bestPin.getOpenTime()).atOffset(ZoneOffset.ofHours(8)).format(DATE_FMT),
-                            bestWickRatio * 100, bestPin.getLowPrice(), maxPinVolRatio,
+                            bestWickRatio * 100, bestPin.getLowPrice(), bestPinVolRatio,
                             history.size(), lowPercentile, threshold))
                     .build());
         }

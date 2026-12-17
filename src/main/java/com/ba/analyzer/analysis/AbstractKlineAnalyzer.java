@@ -106,8 +106,9 @@ public abstract class AbstractKlineAnalyzer implements Analyzer {
     }
 
     protected double calculateVolumeRatio(List<KlineData> recent, List<KlineData> history) {
+        if (recent == null || recent.isEmpty() || history == null || history.isEmpty()) return 1.0;
         double recentAvg = recent.stream().mapToDouble(KlineData::getQuoteVolume).average().orElse(0);
-        double histAvg = history.stream().mapToDouble(KlineData::getQuoteVolume).average().orElse(1);
+        double histAvg = history.stream().mapToDouble(KlineData::getQuoteVolume).average().orElse(0);
         return histAvg > 0 ? recentAvg / histAvg : 1.0;
     }
 
@@ -122,7 +123,8 @@ public abstract class AbstractKlineAnalyzer implements Analyzer {
     protected static boolean getBoolParam(Map<String, Object> params, String key, boolean defaultValue) {
         if (params == null || !params.containsKey(key)) return defaultValue;
         Object val = params.get(key);
+        if (val == null) return defaultValue;
         if (val instanceof Boolean b) return b;
-        return Boolean.parseBoolean(val.toString());
+        return Boolean.parseBoolean(val.toString().trim());
     }
 }

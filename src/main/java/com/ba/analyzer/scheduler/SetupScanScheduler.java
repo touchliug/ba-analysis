@@ -56,8 +56,9 @@ public class SetupScanScheduler {
                     count(r, SetupScanService.TYPE_PULLBACK_CONFIRM),
                     count(r, SetupScanService.TYPE_RETAIL_SHORT));
             if (workflowConfluenceService != null) {
-                workflowConfluenceService.notifySetupConfluenceIfAny(r);
-                workflowConfluenceService.notifySuddenSurgeIfAny(r, setupScanService.getLastSuddenSurgeCandidates());
+                var bottomSurges = setupScanService.getLastSuddenSurgeCandidates();
+                workflowConfluenceService.notifySetupConfluenceIfAny(r, bottomSurges);
+                workflowConfluenceService.notifySuddenSurgeIfAny(r, bottomSurges);
             }
         } catch (Exception e) {
             log.error("setup-scan scheduled scan failed, keeping previous snapshot", e);

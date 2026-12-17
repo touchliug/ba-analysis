@@ -197,6 +197,8 @@ binance:
     four-hour-alert: "0 5 0/4 * * ?"
     # 整点后 12 分钟: ba-sync 在 :05 写完 1h K线/OI, 紧接 hourly-scan(:10) 后扫描启动信号
     setup-scan: "0 12 * * * ?"
+    # 每 3 分钟第 30 秒: 紧跟 ba-sync 每 3 分钟刷新未收盘 1h K 线，提前捕捉盘中平地放量与潜伏池点火
+    intraday-surge: "30 */3 * * * ?"
 
   # 每小时扫描: 最近 N 根已收盘 1h 线连阳 + 同窗口 sum_open_interest 净增 (独立页面, 不进分析器框架)
   hourly-scan:
@@ -269,6 +271,26 @@ binance:
       min-oi-change24h-percent: -5
       max-price-drop24h-percent: 8
       max-price-drop6h-percent: 3
+
+  # 盘中 3 分钟抢跑监控: 盯当前未收盘 1h K 线，3~5 分钟内捕捉平地首爆与潜伏池点火
+  intraday-surge:
+    enabled: true
+    min-elapsed-minutes: 3
+    min-quote-volume24h: 2000000
+    min-live-quote-volume: 500000
+    min-change-percent: 7.0
+    min-volume-rate-multiple: 12.0
+    min-absolute-volume-multiple: 1.5
+    latent-min-live-quote-volume: 300000
+    latent-min-change-percent: 4.0
+    latent-min-volume-rate-multiple: 8.0
+    latent-min-absolute-volume-multiple: 0.8
+    min-close-position: 0.65
+    min-taker-buy-ratio: 0.53
+
+  workflow:
+    # 共振工作流邮件总开关（每日早报 / S级共振 / 突发异动快报），留空则回退复用 four-hour-alert.mail.enabled
+    mail-enabled: true
 
   auth:
     # 留空不启用鉴权；公网部署建议在 .env 设置 ADMIN_PASSWORD，保护写操作/邮件历史/强刷接口
